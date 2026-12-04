@@ -1,4 +1,4 @@
-package me.weishu.kernelsu.ui.webui.file
+package me.weishu.kernelsu.webui.file
 
 import android.util.Base64
 import android.util.Log
@@ -6,23 +6,24 @@ import android.webkit.JavascriptInterface
 import com.topjohnwu.superuser.io.SuFileInputStream
 import java.io.BufferedInputStream
 import java.io.InputStream
+import java.util.UUID
 
-class FileInputStreamInterface {
+class FileInputStreamInterface(private val io: KsuIO) {
     @JavascriptInterface
     fun open(path: String): String = runCatching {
-        if (!KsuIO.canOpenStream()) {
+        if (!io.canOpenStream()) {
             Log.w(TAG, "FileInputStream open rejected: too many open streams")
             return ""
         }
-        val stream = ManagedInputStream(SuFileInputStream.open(path))
-        val id = java.util.UUID.randomUUID().toString()
-        KsuIO.openInputStreams[id] = stream
+        val stream = ManagedInputStream(SuFileInputStream.open(io.openSuFile(path)))
+        val id = UUID.randomUUID().toString()
+        io.openInputStreams[id] = stream
         id
     }.onFailure { Log.e(TAG, "FileInputStream open failed", it) }.getOrElse { "" }
 
     @JavascriptInterface
     fun read(id: String): String = runCatching {
-        val stream = KsuIO.openInputStreams[id] ?: return ""
+        val stream = io.openInputStreams[id] ?: return ""
         val bytesRead = stream.readInto()
         if (bytesRead > 0) {
             Base64.encodeToString(stream.buffer(), 0, bytesRead, Base64.NO_WRAP)
@@ -33,7 +34,7 @@ class FileInputStreamInterface {
 
     @JavascriptInterface
     fun read(id: String, maxBytes: Int): String = runCatching {
-        val stream = KsuIO.openInputStreams[id] ?: return ""
+        val stream = io.openInputStreams[id] ?: return ""
         val bytesRead = stream.readInto(maxBytes)
         if (bytesRead > 0) {
             Base64.encodeToString(stream.buffer(), 0, bytesRead, Base64.NO_WRAP)
@@ -44,13 +45,13 @@ class FileInputStreamInterface {
 
     @JavascriptInterface
     fun available(id: String): Int = runCatching {
-        val stream = KsuIO.openInputStreams[id] ?: return 0
+        val stream = io.openInputStreams[id] ?: return 0
         stream.available()
     }.getOrDefault(0)
 
     @JavascriptInterface
     fun close(id: String): Boolean {
-        val stream = KsuIO.openInputStreams.remove(id) ?: return false
+        val stream = io.openInputStreams.remove(id) ?: return false
         return runCatching {
             stream.close()
             true
@@ -62,10 +63,10 @@ class FileInputStreamInterface {
 
     fun closeAll() {
         while (true) {
-            val entry = KsuIO.openInputStreams.entries.firstOrNull() ?: break
+            val entry = io.openInputStreams.entries.firstOrNull() ?: break
             val id = entry.key
             val stream = entry.value
-            if (!KsuIO.openInputStreams.remove(id, stream)) {
+            if (!io.openInputStreams.remove(id, stream)) {
                 continue
             }
             runCatching {

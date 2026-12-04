@@ -1,18 +1,18 @@
-package me.weishu.kernelsu.ui.webui
+package me.weishu.kernelsu.webui
 
 /**
  * Insets data class from GitHub@MMRLApp/WebUI-X-Portable
  *
  * Data class representing insets (top, bottom, left, right) for a view.
  *
- * This class provides methods to generate CSS code that can be injected into a WebView
+ * This class provides methods to generate CSS and JS code that can be injected into a WebView
  * to apply these insets as CSS variables. This is useful for adapting web content
  * to the safe areas of a device screen, considering notches, status bars, and navigation bars.
  *
- * @property top The top inset value in pixels.
- * @property bottom The bottom inset value in pixels.
- * @property left The left inset value in pixels.
- * @property right The right inset value in pixels.
+ * @property top The top inset value in density-independent pixels.
+ * @property bottom The bottom inset value in density-independent pixels.
+ * @property left The left inset value in density-independent pixels.
+ * @property right The right inset value in density-independent pixels.
  */
 data class Insets(
     val top: Int,
@@ -20,7 +20,7 @@ data class Insets(
     val left: Int,
     val right: Int,
 ) {
-    val css
+    val css: String
         get() = buildString {
             appendLine(":root {")
             appendLine("\t--safe-area-inset-top: ${top}px;")
@@ -37,7 +37,8 @@ data class Insets(
             appendLine("\t--f7-safe-area-right: var(--window-inset-right, 0px) !important;")
             append("}")
         }
-    val js
+
+    val js: String
         get() = buildString {
             append("(function() {")
             append(" var s = document.documentElement.style;")
@@ -47,4 +48,9 @@ data class Insets(
             append(" s.setProperty('--safe-area-inset-left', '${left}px');")
             append("})();")
         }
+
+    companion object {
+        @JvmField
+        val ZERO = Insets(0, 0, 0, 0)
+    }
 }

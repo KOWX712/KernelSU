@@ -1,11 +1,7 @@
 package me.weishu.kernelsu.ui.webui
 
-import android.app.Activity
 import android.content.Intent
-import android.net.Uri
-import android.view.View
 import android.view.ViewGroup
-import android.webkit.WebView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.ActivityResultLauncher
@@ -34,19 +30,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import me.weishu.kernelsu.ui.LocalUiMode
 import me.weishu.kernelsu.ui.UiMode
+import me.weishu.kernelsu.webui.Insets
+import me.weishu.kernelsu.webui.WebUIFileChooserHelper
 
 @Composable
 fun rememberFileLauncher(webUIState: WebUIState): ActivityResultLauncher<Intent> {
     return rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val uris: Array<Uri>? = if (result.resultCode == Activity.RESULT_OK) {
-            result.data?.let { data ->
-                data.clipData?.let { clipData ->
-                    Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
-                } ?: data.data?.let { arrayOf(it) }
-            }
-        } else null
+        val uris = WebUIFileChooserHelper.extractUris(result.resultCode, result.data)
         webUIState.onFileChooserResult(uris)
     }
 }
@@ -75,13 +67,13 @@ fun WebUIScreen(webUIState: WebUIState) {
         }.collect { newInsets ->
             if (webUIState.currentInsets != newInsets) {
                 webUIState.currentInsets = newInsets
-                webUIState.webView?.evaluateJavascript(newInsets.js, null)
+                webUIState.controller?.updateInsets(newInsets)
             }
         }
     }
 
     BackHandler(enabled = webUIState.webCanGoBack) {
-        webUIState.webView?.goBack()
+        webUIState.controller?.goBack()
     }
 
     Box(
@@ -89,35 +81,15 @@ fun WebUIScreen(webUIState: WebUIState) {
             .fillMaxSize()
             .padding(innerPadding)
     ) {
-        webUIState.webView?.let { webView ->
+        webUIState.controller?.let { controller ->
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { _ ->
-                    webView.apply {
+                    controller.webView.apply {
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
                         )
-                        if (!webUIState.isUrlLoaded) {
-                            val homePage = "https://mui.kernelsu.org/index.html"
-                            if (width > 0 && height > 0) {
-                                loadUrl(homePage)
-                                webUIState.isUrlLoaded = true
-                            } else {
-                                val listener = object : View.OnLayoutChangeListener {
-                                    override fun onLayoutChange(
-                                        v: View, left: Int, top: Int, right: Int, bottom: Int,
-                                        oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
-                                    ) {
-                                        if (v.width > 0 && v.height > 0) {
-                                            (v as WebView).loadUrl(homePage)
-                                            webUIState.isUrlLoaded = true
-                                            v.removeOnLayoutChangeListener(this)
-                                        }
-                                    }
-                                }
-                                addOnLayoutChangeListener(listener)
-                            }
-                        }
+                        controller.loadHomePage()
                     }
                 },
                 update = { view ->
@@ -143,8 +115,8 @@ private fun HandleWebViewLifecycle(webUIState: WebUIState) {
     DisposableEffect(lifecycleOwner, webUIState) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> webUIState.webView?.onResume()
-                Lifecycle.Event.ON_PAUSE -> webUIState.webView?.onPause()
+                Lifecycle.Event.ON_RESUME -> webUIState.controller?.onResume()
+                Lifecycle.Event.ON_PAUSE -> webUIState.controller?.onPause()
                 else -> {}
             }
         }
@@ -159,7 +131,7 @@ private fun HandleWebViewLifecycle(webUIState: WebUIState) {
 @Composable
 private fun HandleConfigurationChanges(webUIState: WebUIState) {
     val configuration = LocalConfiguration.current
-    LaunchedEffect(configuration.fontScale, webUIState.webView) {
-        webUIState.webView?.settings?.textZoom = (configuration.fontScale * 100).toInt()
+    LaunchedEffect(configuration.fontScale, webUIState.controller) {
+        webUIState.controller?.setTextZoom((configuration.fontScale * 100).toInt())
     }
 }

@@ -1,16 +1,17 @@
-package me.weishu.kernelsu.ui.webui.file
+package me.weishu.kernelsu.webui.file
 
 import android.util.Base64
 import android.util.Log
 import android.webkit.JavascriptInterface
 import com.topjohnwu.superuser.io.SuRandomAccessFile
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-class RandomAccessFileInterface {
+class RandomAccessFileInterface(private val io: KsuIO) {
     companion object {
         private const val MAX_OPEN_FILES = 30
     }
-    
+
     private val openFiles = ConcurrentHashMap<String, SuRandomAccessFile>()
 
     @JavascriptInterface
@@ -19,8 +20,8 @@ class RandomAccessFileInterface {
             Log.w(TAG, "RandomAccessFile open rejected: too many open files")
             return ""
         }
-        val raf = SuRandomAccessFile.open(path, mode)
-        val id = java.util.UUID.randomUUID().toString()
+        val raf = SuRandomAccessFile.open(io.openSuFile(path), mode)
+        val id = UUID.randomUUID().toString()
         openFiles[id] = raf
         id
     }.onFailure { Log.e(TAG, "RandomAccessFile open failed", it) }.getOrElse { "" }
@@ -168,7 +169,7 @@ class RandomAccessFileInterface {
     @JavascriptInterface
     fun getFilePointer(id: String): Long = runCatching {
         val raf = openFiles[id] ?: return -1L
-        synchronized(raf) { raf.getFilePointer() }
+        synchronized(raf) { raf.filePointer }
     }.onFailure { Log.e(TAG, "RandomAccessFile getFilePointer failed", it) }.getOrElse { -1L }
 
     @JavascriptInterface

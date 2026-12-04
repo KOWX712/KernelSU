@@ -9,8 +9,9 @@ import android.webkit.WebView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.topjohnwu.superuser.Shell
 import me.weishu.kernelsu.R
+import me.weishu.kernelsu.webui.Insets
+import me.weishu.kernelsu.webui.WebUIController
 
 sealed class WebUIEvent {
     data object Loading : WebUIEvent()
@@ -24,20 +25,18 @@ sealed class WebUIEvent {
 }
 
 class WebUIState {
-    var webView: WebView? = null
-    var rootShell: Shell? = null
-    var webViewInterface: WebViewInterface? = null
-    var downloadInterface: WebUIDownloadInterface? = null
-    lateinit var modDir: String
+    var controller by mutableStateOf<WebUIController?>(null)
+    val webView: WebView?
+        get() = controller?.webView
+
     var moduleName: String = ""
 
     var uiEvent by mutableStateOf<WebUIEvent>(WebUIEvent.Loading)
-    var isUrlLoaded = false
+
     @Volatile
-    var currentInsets: Insets = Insets(0, 0, 0, 0)
+    var currentInsets: Insets = Insets.ZERO
     var isInsetsEnabled by mutableStateOf(false)
     var webCanGoBack by mutableStateOf(false)
-    var filePathCallback: android.webkit.ValueCallback<Array<Uri>>? = null
 
     fun onAlertResult() {
         val event = uiEvent
@@ -64,8 +63,7 @@ class WebUIState {
     }
 
     fun onFileChooserResult(uris: Array<Uri>?) {
-        filePathCallback?.onReceiveValue(uris)
-        filePathCallback = null
+        controller?.onFileChooserResult(uris)
         uiEvent = WebUIEvent.WebViewReady
     }
 
@@ -75,18 +73,7 @@ class WebUIState {
 
     fun dispose(activity: Activity) {
         activity.setTaskDescription(activity.getString(R.string.app_name))
-        downloadInterface?.destroy()
-        downloadInterface = null
-        webViewInterface?.destroy()
-        webViewInterface = null
-        webView?.let { view ->
-            (view.parent as? android.view.ViewGroup)?.removeView(view)
-            view.destroy()
-        }
-        webView = null
-        filePathCallback?.onReceiveValue(null)
-        filePathCallback = null
-        rootShell?.close()
-        rootShell = null
+        controller?.destroy()
+        controller = null
     }
 }

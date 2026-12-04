@@ -1,18 +1,18 @@
-package me.weishu.kernelsu.ui.webui
+package me.weishu.kernelsu.webui
 
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
-private const val DEFAULT_WEBUI_DOWNLOAD_NAME = "download.bin"
+const val DEFAULT_WEBUI_DOWNLOAD_NAME = "download.bin"
 
-internal fun resolveWebUIDownloadFile(downloadsDir: File, requestedFileName: String?): File {
+fun resolveWebUIDownloadFile(downloadsDir: File, requestedFileName: String?): File {
     val fileName = sanitizeWebUIDownloadFileName(requestedFileName)
     return File(downloadsDir, fileName)
 }
 
-internal fun sanitizeWebUIDownloadFileName(requestedFileName: String?): String {
+fun sanitizeWebUIDownloadFileName(requestedFileName: String?): String {
     val trimmed = requestedFileName?.trim().orEmpty()
     if (trimmed.isEmpty()) return DEFAULT_WEBUI_DOWNLOAD_NAME
 
@@ -28,7 +28,12 @@ internal fun sanitizeWebUIDownloadFileName(requestedFileName: String?): String {
     return candidate
 }
 
-internal fun writeWebUIDownload(
+fun resolveWebUIDownloadMimeType(fileName: String, providedMimeType: String? = null): String =
+    providedMimeType?.trim()?.takeIf { it.isNotEmpty() }
+        ?: MimeUtil.getMimeFromFileName(fileName)
+        ?: "application/octet-stream"
+
+fun writeWebUIDownload(
     target: File,
     source: InputStream,
     outputStreamFactory: (File) -> OutputStream = ::FileOutputStream,
@@ -40,7 +45,7 @@ internal fun writeWebUIDownload(
     }
 }
 
-internal fun writeWebUIDownload(
+fun writeWebUIDownload(
     source: InputStream,
     output: OutputStream,
     onBytesWritten: (Long) -> Unit = {},

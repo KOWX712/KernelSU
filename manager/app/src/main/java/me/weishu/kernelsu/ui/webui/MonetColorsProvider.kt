@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import me.weishu.kernelsu.ui.LocalUiMode
 import me.weishu.kernelsu.ui.UiMode
+import me.weishu.kernelsu.webui.WebUIColors
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.util.concurrent.atomic.AtomicReference
 
@@ -85,7 +86,7 @@ object MonetColorsProvider {
                 "filledCardDisabledContainerColor" to colorScheme.surfaceVariant.toCssValue()
             )
 
-            colorsCss.set(monetColors.toCssVars())
+            colorsCss.set(WebUIColors.toCssVars(monetColors))
         }
     }
 
@@ -140,17 +141,7 @@ object MonetColorsProvider {
                 "filledCardDisabledContainerColor" to colorScheme.surfaceVariant.toCssValue()
             )
 
-            colorsCss.set(monetColors.toCssVars())
-        }
-    }
-
-    private fun Map<String, String>.toCssVars(): String {
-        return buildString {
-            append(":root {\n")
-            for ((k, v) in this@toCssVars) {
-                append("  --$k: $v;\n")
-            }
-            append("}\n")
+            colorsCss.set(WebUIColors.toCssVars(monetColors))
         }
     }
 

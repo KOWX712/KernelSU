@@ -14,9 +14,10 @@
  * limitations under the License.
  */
 
-package me.weishu.kernelsu.ui.webui;
+package me.weishu.kernelsu.webui;
 
 import java.net.URLConnection;
+import java.util.Locale;
 
 class MimeUtil {
 
@@ -49,7 +50,7 @@ class MimeUtil {
             return null;
         }
 
-        final String extension = fileName.substring(finalFullStop + 1).toLowerCase();
+        final String extension = fileName.substring(finalFullStop + 1).toLowerCase(Locale.ROOT);
 
         return switch (extension) {
             case "webm" -> "video/webm";

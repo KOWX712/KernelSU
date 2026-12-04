@@ -3,21 +3,24 @@ package me.weishu.kernelsu.ui.webui
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
-import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.webkit.WebViewAssetLoader
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -25,23 +28,25 @@ import me.weishu.kernelsu.R
 import me.weishu.kernelsu.data.model.AppInfo
 import me.weishu.kernelsu.data.repository.ModuleRepositoryImpl
 import me.weishu.kernelsu.ui.util.AppIconCache
-import me.weishu.kernelsu.ui.util.createRootShell
+import me.weishu.kernelsu.ui.util.DownloadManager
+import me.weishu.kernelsu.ui.util.DownloadService
+import me.weishu.kernelsu.ui.util.createRootShell as createKsuRootShell
+import me.weishu.kernelsu.ui.util.listModules
 import me.weishu.kernelsu.ui.util.withMainUserUid
 import me.weishu.kernelsu.ui.viewmodel.SuperUserViewModel
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import me.weishu.kernelsu.webui.Insets
+import me.weishu.kernelsu.webui.WebUIController
+import me.weishu.kernelsu.webui.WebUIDownloadCallback
+import me.weishu.kernelsu.webui.WebUIHost
+import me.weishu.kernelsu.webui.WebUIOptions
+import me.weishu.kernelsu.webui.WebUISystemBars
+import me.weishu.kernelsu.webui.pm.WebUIPackageInfo
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
-private const val WEB_DOMAIN = "mui.kernelsu.org"
-private const val KSU_SCHEME = "ksu"
-private const val ICON_HOST = "icon"
-private const val INTERNAL_BLOB_DOWNLOAD_HOST = "blob-download.kernelsu.internal"
-
-private fun loadDownloadJs(context: Context): String {
-    return context.assets.open("webview/download.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
-}
-
-internal fun webUIApps(): List<AppInfo> = runBlocking {
+private fun webUIApps(): List<AppInfo> = runBlocking {
     SuperUserViewModel.loadApps(useCache = true).getOrNull()?.first.orEmpty()
 }
 
@@ -63,163 +68,300 @@ internal suspend fun prepareWebView(
     moduleId: String,
     webUIState: WebUIState,
 ) {
-    withContext(Dispatchers.IO) {
+    val moduleInfo = withContext(Dispatchers.IO) {
         val repo = ModuleRepositoryImpl()
         val modules = repo.getModules().getOrDefault(emptyList())
-        val moduleInfo = modules.find { info -> info.id == moduleId }
+        modules.find { info -> info.id == moduleId }
+    }
 
-        if (moduleInfo == null) {
-            withContext(Dispatchers.Main) {
-                webUIState.uiEvent = WebUIEvent.Error(activity.getString(R.string.no_such_module, moduleId))
-            }
-            return@withContext
-        }
-
-        if (!moduleInfo.hasWebUi || !moduleInfo.enabled || moduleInfo.update || moduleInfo.remove) {
-            withContext(Dispatchers.Main) {
-                webUIState.uiEvent = WebUIEvent.Error(activity.getString(R.string.module_unavailable, moduleInfo.name))
-            }
-            return@withContext
-        }
-
-        webUIState.moduleName = moduleInfo.name
-        webUIState.modDir = "/data/adb/modules/${moduleId}"
-
-        val shell = createRootShell(true)
-        webUIState.rootShell = shell
-
+    if (moduleInfo == null) {
         withContext(Dispatchers.Main) {
-            activity.setTaskDescription(activity.getString(R.string.app_name) + " - ${moduleInfo.name}")
+            webUIState.uiEvent = WebUIEvent.Error(activity.getString(R.string.no_such_module, moduleId))
+        }
+        return
+    }
 
-            val webView = WebView(activity)
-            webView.setBackgroundColor(Color.TRANSPARENT)
+    if (!moduleInfo.hasWebUi || !moduleInfo.enabled || moduleInfo.update || moduleInfo.remove) {
+        withContext(Dispatchers.Main) {
+            webUIState.uiEvent = WebUIEvent.Error(activity.getString(R.string.module_unavailable, moduleInfo.name))
+        }
+        return
+    }
 
-            val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
-            WebView.setWebContentsDebuggingEnabled(prefs.getBoolean("enable_web_debugging", false))
+    webUIState.moduleName = moduleInfo.name
+    val modDir = "/data/adb/modules/$moduleId"
+    val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    val enableWebDebugging = prefs.getBoolean("enable_web_debugging", false)
 
-            webView.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = false
+    val options = WebUIOptions(
+        modDir = modDir,
+        enableWebDebugging = enableWebDebugging,
+    )
+    val host = KernelSUWebUIHost(activity, webUIState)
+    val controller = WebUIController.create(activity, options, host)
+
+    withContext(Dispatchers.Main) {
+        activity.setTaskDescription(activity.getString(R.string.app_name) + " - ${moduleInfo.name}")
+        webUIState.controller = controller
+        webUIState.uiEvent = WebUIEvent.WebViewReady
+    }
+}
+
+private class KernelSUWebUIHost(
+    private val activity: Activity,
+    private val webUIState: WebUIState,
+) : WebUIHost() {
+
+    override val downloadCallback: WebUIDownloadCallback = KernelSUWebUIDownloadCallback()
+
+    override fun createRootShell(globalMnt: Boolean): Shell {
+        return createKsuRootShell(globalMnt = globalMnt)
+    }
+
+    override fun getModuleInfoJson(modDir: String, rootShell: Shell): String {
+        val moduleInfos = JSONArray(listModules())
+        val currentModuleInfo = JSONObject()
+        currentModuleInfo.put("moduleDir", modDir)
+        val moduleId = File(modDir).name
+        for (i in 0 until moduleInfos.length()) {
+            val currentInfo = moduleInfos.getJSONObject(i)
+            if (currentInfo.getString("id") != moduleId) {
+                continue
             }
-
-            val webRoot = File("${webUIState.modDir}/webroot")
-            val webViewAssetLoader = WebViewAssetLoader.Builder()
-                .setDomain(WEB_DOMAIN)
-                .addPathHandler(
-                    "/",
-                    SuFilePathHandler(
-                        activity,
-                        webRoot,
-                        shell,
-                        { webUIState.currentInsets },
-                        { enable -> webUIState.isInsetsEnabled = enable })
-                )
-                .build()
-
-            // WebViewClient
-            webView.webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    val url = request.url
-
-                    BlobDownloadHandler.shouldInterceptRequest(request)?.let { return it }
-
-                    if (url.scheme.equals(KSU_SCHEME, ignoreCase = true) && url.host.equals(ICON_HOST, ignoreCase = true)) {
-                        val packageName = url.path?.substring(1)
-                        if (!packageName.isNullOrEmpty()) {
-                            val appInfo = webUIApps()
-                                .find { it.packageName == packageName }
-                                ?.packageInfo?.applicationInfo
-                            if (appInfo != null) {
-                                val icon = AppIconCache.loadIconSync(activity, appInfo.withMainUserUid(activity), 512)
-                                val stream = ByteArrayOutputStream()
-                                icon.compress(Bitmap.CompressFormat.PNG, 100, stream)
-                                return WebResourceResponse(
-                                    "image/png", null, 200, "OK",
-                                    mapOf("Access-Control-Allow-Origin" to "*"),
-                                    ByteArrayInputStream(stream.toByteArray())
-                                )
-                            } else {
-                                val errorMsg = "No such package"
-                                val errorStream = ByteArrayInputStream(errorMsg.toByteArray(Charsets.UTF_8))
-                                return WebResourceResponse(
-                                    "text/plain",
-                                    "utf-8",
-                                    404,
-                                    "Not Found",
-                                    mapOf("Access-Control-Allow-Origin" to "*"),
-                                    errorStream
-                                )
-                            }
-                        }
-                    }
-                    return webViewAssetLoader.shouldInterceptRequest(url)
-                }
-
-                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-                    webUIState.webCanGoBack = view?.canGoBack() ?: false
-                    if (webUIState.isInsetsEnabled) webUIState.webView?.evaluateJavascript(webUIState.currentInsets.js, null)
-                    view?.evaluateJavascript(loadDownloadJs(activity), null)
-                    super.doUpdateVisitedHistory(view, url, isReload)
-                }
+            val keys = currentInfo.keys()
+            for (key in keys) {
+                currentModuleInfo.put(key, currentInfo.get(key))
             }
+            break
+        }
+        return currentModuleInfo.toString()
+    }
 
-            // WebChromeClient
-            webView.webChromeClient = object : WebChromeClient() {
-                override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                    if (message == null || result == null) return false
-                    webUIState.uiEvent = WebUIEvent.ShowAlert(message, result)
-                    return true
-                }
+    override fun listPackages(context: Context): List<WebUIPackageInfo> {
+        return webUIApps()
+            .filterNot { it.special }
+            .map { WebUIPackageInfo.fromPackageInfo(it.packageInfo, it.label) }
+    }
 
-                override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                    if (message == null || result == null) return false
-                    webUIState.uiEvent = WebUIEvent.ShowConfirm(message, result)
-                    return true
-                }
+    override fun loadAppIcon(context: Context, packageName: String, size: Int): Bitmap? {
+        val appInfo = webUIApps()
+            .find { it.packageName == packageName }
+            ?.packageInfo?.applicationInfo
+            ?: return null
+        return AppIconCache.loadIconSync(activity, appInfo.withMainUserUid(activity), size)
+    }
 
-                override fun onJsPrompt(
-                    view: WebView?,
-                    url: String?,
-                    message: String?,
-                    defaultValue: String?,
-                    result: JsPromptResult?
-                ): Boolean {
-                    if (message == null || result == null || defaultValue == null) return false
-                    webUIState.uiEvent = WebUIEvent.ShowPrompt(message, defaultValue, result)
-                    return true
-                }
-
-                override fun onShowFileChooser(
-                    webView: WebView?, filePathCallback: ValueCallback<Array<Uri>>?, fileChooserParams: FileChooserParams?
-                ): Boolean {
-                    webUIState.filePathCallback?.onReceiveValue(null)
-                    webUIState.filePathCallback = filePathCallback
-
-                    val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply { type = "*/*" }
-                    if (fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
-                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    }
-                    webUIState.uiEvent = WebUIEvent.ShowFileChooser(intent)
-                    return true
-                }
-            }
-
-            // JS Interface
-            val webviewInterface = WebViewInterface(webUIState)
-            val downloadInterface = WebUIDownloadInterface(webUIState)
-            webUIState.webViewInterface = webviewInterface
-            webUIState.downloadInterface = downloadInterface
-            webUIState.webView = webView
-            webView.addJavascriptInterface(webviewInterface, "ksu")
-            webView.addJavascriptInterface(downloadInterface, "ksu_download")
-            webView.setDownloadListener { url, _, _, _, _ ->
-                if (Uri.parse(url).host != INTERNAL_BLOB_DOWNLOAD_HOST) {
-                    downloadInterface.openExternal(url)
-                }
-            }
-            webView.evaluateJavascript(loadDownloadJs(activity), null)
-            webUIState.uiEvent = WebUIEvent.WebViewReady
+    override fun getColorsCss(): String {
+        val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val colorMode = prefs.getInt("color_mode", 0)
+        val uiMode = prefs.getString("ui_mode", "miuix")
+        return if ((colorMode in 3..6) || uiMode == "material") {
+            MonetColorsProvider.getColorsCss()
+        } else {
+            ""
         }
     }
+
+    override fun getInsets(): Insets = webUIState.currentInsets
+
+    override fun onEnableEdgeToEdge(enable: Boolean) {
+        webUIState.isInsetsEnabled = enable
+    }
+
+    override fun onFullScreen(enable: Boolean) {
+        WebUISystemBars.setFullScreen(activity.window, enable)
+        webUIState.controller?.enableEdgeToEdge(enable) ?: onEnableEdgeToEdge(enable)
+    }
+
+    override fun onExit() {
+        webUIState.requestExit()
+    }
+
+    override fun onCanGoBackChanged(canGoBack: Boolean) {
+        webUIState.webCanGoBack = canGoBack
+    }
+
+    override fun onJsAlert(
+        view: WebView?,
+        url: String?,
+        message: String,
+        result: JsResult,
+    ): Boolean {
+        webUIState.uiEvent = WebUIEvent.ShowAlert(message, result)
+        return true
+    }
+
+    override fun onJsConfirm(
+        view: WebView?,
+        url: String?,
+        message: String,
+        result: JsResult,
+    ): Boolean {
+        webUIState.uiEvent = WebUIEvent.ShowConfirm(message, result)
+        return true
+    }
+
+    override fun onJsPrompt(
+        view: WebView?,
+        url: String?,
+        message: String,
+        defaultValue: String,
+        result: JsPromptResult,
+    ): Boolean {
+        webUIState.uiEvent = WebUIEvent.ShowPrompt(message, defaultValue, result)
+        return true
+    }
+
+    override fun onShowFileChooser(
+        intent: Intent,
+        fileChooserParams: WebChromeClient.FileChooserParams?,
+    ): Boolean {
+        webUIState.uiEvent = WebUIEvent.ShowFileChooser(intent)
+        return true
+    }
+}
+
+private class KernelSUWebUIDownloadCallback : WebUIDownloadCallback() {
+    companion object {
+        // Use a different notification ID range to avoid collision with DownloadService
+        private const val WEBUI_NOTIFICATION_ID_BASE = 200000
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lastNotifiedProgress = ConcurrentHashMap<Int, Int>()
+
+    override fun onDownloadStarted(context: Context, fileName: String, mimeType: String): Any {
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        val downloadId = DownloadManager.registerLocalSave(
+            fileName = fileName,
+            mimeType = mimeType,
+        )
+        lastNotifiedProgress[downloadId] = -1
+        ensureNotificationChannel(notificationManager, context)
+        notificationManager.notify(
+            WEBUI_NOTIFICATION_ID_BASE + downloadId,
+            buildProgressNotification(context, fileName, 0),
+        )
+        return downloadId
+    }
+
+    override fun onDownloadProgress(context: Context, token: Any?, fileName: String, progress: Int) {
+        val downloadId = token as? Int ?: return
+        DownloadManager.updateProgress(downloadId, progress)
+        val last = lastNotifiedProgress[downloadId] ?: -1
+        if (progress - last >= 2 || progress == 100) {
+            val notificationManager = context.getSystemService(NotificationManager::class.java)
+            notificationManager.notify(
+                WEBUI_NOTIFICATION_ID_BASE + downloadId,
+                buildProgressNotification(context, fileName, progress),
+            )
+            lastNotifiedProgress[downloadId] = progress
+        }
+    }
+
+    override fun onDownloadCompleted(
+        context: Context,
+        token: Any?,
+        fileName: String,
+        uri: Uri,
+        mimeType: String,
+    ) {
+        val downloadId = token as? Int ?: return
+        lastNotifiedProgress.remove(downloadId)
+        DownloadManager.markCompleted(downloadId, uri)
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        notificationManager.notify(
+            WEBUI_NOTIFICATION_ID_BASE + downloadId,
+            buildCompletionNotification(context, downloadId, fileName, uri, mimeType),
+        )
+        postToast(context, context.getString(R.string.download_complete_content, fileName))
+    }
+
+    override fun onDownloadFailed(
+        context: Context,
+        token: Any?,
+        fileName: String,
+        error: Throwable,
+    ) {
+        val downloadId = token as? Int ?: return
+        lastNotifiedProgress.remove(downloadId)
+        DownloadManager.markFailed(downloadId, error.message ?: "Unknown error")
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        notificationManager.notify(
+            WEBUI_NOTIFICATION_ID_BASE + downloadId,
+            buildFailureNotification(context, fileName),
+        )
+        postToast(context, context.getString(R.string.download_failed_content, fileName))
+    }
+
+    private fun postToast(context: Context, message: String) {
+        mainHandler.post {
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun ensureNotificationChannel(notificationManager: NotificationManager, context: Context) {
+        notificationManager.createNotificationChannel(
+            NotificationChannel(
+                DownloadService.CHANNEL_ID,
+                context.getString(R.string.download_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            )
+        )
+    }
+
+    private fun buildProgressNotification(
+        context: Context,
+        fileName: String,
+        progress: Int,
+    ): Notification = NotificationCompat.Builder(context, DownloadService.CHANNEL_ID)
+        .setContentTitle(context.getString(R.string.download_progress_title, fileName))
+        .setContentText("$progress%")
+        .setSmallIcon(android.R.drawable.stat_sys_download)
+        .setProgress(100, progress, progress == 0)
+        .setOngoing(true)
+        .setSilent(true)
+        .build()
+
+    private fun buildCompletionNotification(
+        context: Context,
+        downloadId: Int,
+        fileName: String,
+        contentUri: Uri,
+        mimeType: String,
+    ): Notification {
+        val openIntent = Intent.createChooser(
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            context.getString(R.string.open),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            downloadId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(context, DownloadService.CHANNEL_ID)
+            .setContentTitle(context.getString(R.string.download_complete_title))
+            .setContentText(context.getString(R.string.download_complete_content, fileName))
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .addAction(android.R.drawable.ic_menu_view, context.getString(R.string.open), pendingIntent)
+            .build()
+    }
+
+    private fun buildFailureNotification(
+        context: Context,
+        fileName: String,
+    ): Notification = NotificationCompat.Builder(context, DownloadService.CHANNEL_ID)
+        .setContentTitle(context.getString(R.string.download_failed_title))
+        .setContentText(context.getString(R.string.download_failed_content, fileName))
+        .setSmallIcon(android.R.drawable.stat_notify_error)
+        .setAutoCancel(true)
+        .build()
 }

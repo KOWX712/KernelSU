@@ -1,27 +1,39 @@
-package me.weishu.kernelsu.ui.webui.file
+package me.weishu.kernelsu.webui.file
 
 import android.webkit.JavascriptInterface
+import com.topjohnwu.superuser.Shell
+import com.topjohnwu.superuser.io.SuFile
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 
-const val TAG = "KsuIO"
+internal const val TAG = "KsuIO"
 
-object KsuIO {
-    private const val KSU_IO_VERSION = 1
-    private const val MAX_OPEN_STREAMS = 50
+class KsuIO(
+    private val shellProvider: (() -> Shell?)? = null,
+) {
+    companion object {
+        private const val KSU_IO_VERSION = 1
+        private const val MAX_OPEN_STREAMS = 50
+    }
 
     internal val openInputStreams = ConcurrentHashMap<String, ManagedInputStream>()
     internal val openOutputStreams = ConcurrentHashMap<String, OutputStream>()
 
-    private val fileOutputStream = FileOutputStreamInterface()
-    private val fileInputStream = FileInputStreamInterface()
-    private val randomAccessFile = RandomAccessFileInterface()
+    private val fileOutputStream = FileOutputStreamInterface(this)
+    private val fileInputStream = FileInputStreamInterface(this)
+    private val randomAccessFile = RandomAccessFileInterface(this)
+
+    internal fun openSuFile(path: String): SuFile {
+        val file = SuFile(path)
+        shellProvider?.invoke()?.let { file.shell = it }
+        return file
+    }
 
     @JavascriptInterface
     fun version(): Int = KSU_IO_VERSION
 
     @JavascriptInterface
-    fun File(path: String): FileInterface = FileInterface(path)
+    fun File(path: String): FileInterface = FileInterface(path, this)
 
     @JavascriptInterface
     fun FileInputStream(): FileInputStreamInterface = fileInputStream
