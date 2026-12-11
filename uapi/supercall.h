@@ -21,6 +21,8 @@ static const __u32 KSU_INSTALL_MAGIC2 = 0xCAFEBABE;
 
 /* Downstream sys_reboot extension magic numbers */
 static const __u32 CHANGE_MANAGER_UID = 10006;
+static const __u32 GET_SULOG_DUMP = 10009; /* sulogv1 placeholder */
+static const __u32 GET_SULOG_DUMP_V2 = 10010; /* get sulog dump, max, last 250 escalations */
 
 struct ksu_become_daemon_cmd {
     __u8 token[65]; /* Input: daemon token (null-terminated) */
