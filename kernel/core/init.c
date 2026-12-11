@@ -29,6 +29,7 @@
 #include "feature/module_blacklist.h"
 #include "feature/shell_su_adb_only.h"
 #include "feature/avc_spoof.h"
+#include "feature/spoof_uname.h"
 #include "infra/symbol_resolver.h"
 #include "preinit/preinit.h"
 
@@ -227,6 +228,7 @@ void __exit kernelsu_exit(void)
     ksu_avc_spoof_exit();
 
     ksu_supercalls_exit();
+    ksu_restore_spoofed_uname();
 
     if (!ksu_late_loaded) {
         ksu_ksud_exit();
