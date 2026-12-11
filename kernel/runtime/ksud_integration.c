@@ -23,6 +23,7 @@
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
+#include "infra/unexported.h"
 #include "runtime/ksud.h"
 #include "runtime/ksud_boot.h"
 #include "policy/feature.h"
@@ -139,7 +140,7 @@ static bool check_argv(struct user_arg_ptr argv, int index, const char *expected
     if (!p || IS_ERR(p))
         goto fail;
 
-    if (strncpy_from_user_nofault(buf, p, buf_len) <= 0)
+    if (ksu_strncpy_from_user_nofault(buf, p, buf_len) <= 0)
         goto fail;
 
     buf[buf_len - 1] = '\0';
@@ -531,7 +532,11 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
 
 bool ksu_is_fastbootd_requested(void)
 {
+#ifdef CONFIG_KSU_NON_ANDROID
+    return false;
+#else
     return !ksu_boot_completed && is_volumeup_enough(volumeup_pressed_count);
+#endif
 }
 
 bool ksu_is_safe_mode()

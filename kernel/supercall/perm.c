@@ -4,7 +4,9 @@
 #include "manager/manager_identity.h"
 #include "policy/allowlist.h"
 #include "util.h"
+#ifdef CONFIG_KSU_SELINUX
 #include "objsec.h"
+#endif
 
 bool only_manager(void)
 {
@@ -18,8 +20,12 @@ bool only_root(void)
 
 bool require_load_policy_perm(void)
 {
+#ifdef CONFIG_KSU_SELINUX
     return ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__LOAD_POLICY,
                                    NULL) == 0;
+#else
+    return only_root();
+#endif
 }
 
 bool manager_or_root(void)
