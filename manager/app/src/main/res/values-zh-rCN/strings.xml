@@ -242,6 +242,7 @@
     <string name="settings_module_description_max_lines">模块描述最大行数</string>
     <string name="settings_module_description_max_lines_summary">超出行数的描述自动折叠，点按卡片展开全文</string>
     <string name="unit_lines">行</string>
+    <string name="settings_official_icon">使用官方图标</string>
     <string name="settings_color_spec">色彩标准</string>
     <string name="settings_color_style">色彩风格</string>
     <string name="color_blue">蓝色</string>
