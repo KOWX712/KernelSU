@@ -24,13 +24,16 @@ import top.yukonga.miuix.kmp.utils.springAnimateToPage
 class MainPagerState(
     val pagerState: PagerState,
     private val coroutineScope: CoroutineScope,
+    initialPage: Int = pagerState.currentPage,
     private val animatePageChanges: () -> Boolean,
 ) {
-    var selectedPage by mutableIntStateOf(pagerState.currentPage)
+    var selectedPage by mutableIntStateOf(initialPage)
         private set
 
     var isNavigating by mutableStateOf(false)
         private set
+
+    var usePager by mutableStateOf(true)
 
     private var navJob: Job? = null
 
@@ -40,6 +43,9 @@ class MainPagerState(
         navJob?.cancel()
 
         selectedPage = targetIndex
+
+        if (!usePager) return
+
         isNavigating = true
 
         navJob = coroutineScope.launch {
@@ -62,6 +68,7 @@ class MainPagerState(
     }
 
     fun syncPage() {
+        if (!usePager) return
         if (!isNavigating && selectedPage != pagerState.currentPage) {
             selectedPage = pagerState.currentPage
         }
@@ -72,11 +79,12 @@ class MainPagerState(
 fun rememberMainPagerState(
     pagerState: PagerState,
     coroutineScope: CoroutineScope = rememberCoroutineScope(),
+    initialPage: Int = pagerState.currentPage,
     animatePageChanges: () -> Boolean = { true },
 ): MainPagerState {
     val latest = androidx.compose.runtime.rememberUpdatedState(animatePageChanges)
     return remember(pagerState, coroutineScope) {
-        MainPagerState(pagerState, coroutineScope) { latest.value() }
+        MainPagerState(pagerState, coroutineScope, initialPage) { latest.value() }
     }
 }
 
