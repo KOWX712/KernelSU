@@ -609,6 +609,18 @@ unhook:
     return -ENOSYS;
 }
 
+static void unhook_selinux_status_open(void)
+{
+    if (sel_open_handle_status_slot && orig_sel_open_handle_status) {
+        int ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
+                                 sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        orig_sel_open_handle_status = NULL;
+        if (ret) {
+            pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\n", ret);
+        }
+    }
+}
+
 static void ksu_selinux_hide_unhook()
 {
     int ret;
@@ -628,14 +640,7 @@ static void ksu_selinux_hide_unhook()
             pr_err("selinux_hide: exit: patch_text access_write err: %d\n", ret);
         }
     }
-    if (sel_open_handle_status_slot && orig_sel_open_handle_status) {
-        ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
-                             sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
-        orig_sel_open_handle_status = NULL;
-        if (ret) {
-            pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\n", ret);
-        }
-    }
+    unhook_selinux_status_open();
     ksu_lsm_unhook(&selinux_setprocattr_hook);
 }
 
@@ -738,16 +743,22 @@ void __init ksu_selinux_hide_init()
 
 void __exit ksu_selinux_hide_exit()
 {
+    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
     mutex_lock(&selinux_hide_mutex);
+    ksu_selinux_hide_enabled = false;
     if (ksu_selinux_hide_running) {
         ksu_selinux_hide_disable();
         ksu_selinux_hide_running = false;
     }
+    unhook_selinux_status_open();
+    static_key_disable(&fake_status_initialize_key.key);
     mutex_unlock(&selinux_hide_mutex);
-    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+    synchronize_rcu();
+    // Intentionally do NOT free fake_status: my_sel_open_handle_status()
+    // stores it in filp->private_data without taking a page refcount (and
+    // sel_mmap_handle_status() maps it into userspace via remap_pfn_range).
+    // Any surviving fd or mapping would UAF if the page were freed on unload.
     mutex_lock(&selinux_state.status_lock);
-    if (fake_status)
-        __free_page(fake_status);
     fake_status = NULL;
     mutex_unlock(&selinux_state.status_lock);
 }

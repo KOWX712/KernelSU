@@ -1,3 +1,4 @@
+#include <linux/atomic.h>
 #include <linux/gfp.h>
 #include <linux/fdtable.h>
 #include <linux/export.h>
@@ -7,11 +8,13 @@
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/jiffies.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/mount.h>
+#include <linux/wait.h>
 
 #include "objsec.h"
 
@@ -334,15 +337,23 @@ static int ksu_wrapper_fadvise(struct file *fp, loff_t off1, loff_t off2, int fl
     return -EINVAL;
 }
 
+static atomic_t ksu_wrapper_dentry_count = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(ksu_wrapper_dentry_wq);
+
+static const struct file_operations ksu_wrapper_released_fops = {
+    .owner = THIS_MODULE,
+};
+
 static void ksu_release_file_wrapper(struct ksu_file_wrapper *data);
 
 static int ksu_wrapper_release(struct inode *inode, struct file *filp)
 {
     // https://cs.android.com/android/kernel/superproject/+/common-android-mainline:common/fs/file_table.c;l=467-473;drc=3be0b283b562eabbc2b1f3bb534dc8903079bbaa
-    // f_op->release is called before fops_put(f_op), so we put it manually.
-    fops_put(filp->f_op);
-    // prevent it from being put again
-    filp->f_op = NULL;
+    // __fput() calls fops_put(filp->f_op) after ->release() returns. Point
+    // filp->f_op at a static fops owned by THIS_MODULE before freeing the
+    // dynamic wrapper->ops so the module reference stays held until after
+    // ksu_wrapper_release() returns.
+    filp->f_op = &ksu_wrapper_released_fops;
     ksu_release_file_wrapper(filp->private_data);
     return 0;
 }
@@ -421,6 +432,8 @@ static void ksu_wrapper_d_release(struct dentry *dentry)
     struct path *orig_path = dentry->d_fsdata;
     path_put(orig_path);
     kfree(orig_path);
+    if (atomic_dec_and_test(&ksu_wrapper_dentry_count))
+        wake_up(&ksu_wrapper_dentry_wq);
 }
 
 static const struct dentry_operations ksu_file_wrapper_d_ops = { .d_dname = ksu_wrapper_d_dname,
@@ -562,6 +575,7 @@ int ksu_install_file_wrapper(int fd)
     // Some applications (such as screen) won't work if the tty's path is weird,
     // Therefore, we use d_dname to spoof it to return the path to the original file.
     wrapper_file->f_path.dentry->d_fsdata = orig_path;
+    atomic_inc(&ksu_wrapper_dentry_count);
     wrapper_file->f_path.dentry->d_op = &ksu_file_wrapper_d_ops;
 
     fd_install(out_fd, wrapper_file);
@@ -597,4 +611,13 @@ void __init ksu_file_wrapper_init(void)
     }
     fput(dummy);
 #endif
+}
+
+void __exit ksu_file_wrapper_exit(void)
+{
+    if (!wait_event_timeout(ksu_wrapper_dentry_wq, atomic_read(&ksu_wrapper_dentry_count) == 0,
+                            msecs_to_jiffies(5000))) {
+        pr_warn("file_wrapper: timed out waiting for %d wrapper dentries to release\n",
+                atomic_read(&ksu_wrapper_dentry_count));
+    }
 }
