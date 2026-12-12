@@ -105,6 +105,7 @@ fun HomePagerMiuix(
     Scaffold(
         topBar = {
             TopBar(
+                appName = state.appName,
                 scrollBehavior = scrollBehavior,
                 backdrop = backdrop,
             )
@@ -227,6 +228,7 @@ private fun UpdateCard(
 
 @Composable
 private fun TopBar(
+    appName: String,
     scrollBehavior: ScrollBehavior,
     backdrop: LayerBackdrop?,
 ) {
@@ -238,7 +240,7 @@ private fun TopBar(
         defaultWindowInsetsPadding = false,
         backdrop = backdrop,
         progressiveBlur = true,
-        title = stringResource(R.string.app_name),
+        title = appName,
         actions = {
             RebootListPopupMiuix()
         },
@@ -700,6 +702,7 @@ private fun previewHomeScreenState(
     isLateLoadMode: Boolean = false,
     selinuxStatus: String = "Enforcing",
 ) = HomeUiState(
+    appName = "KernelSU",
     kernelVersion = KernelVersion(6, 1, 0),
     ksuVersion = ksuVersion,
     lkmMode = lkmMode,
