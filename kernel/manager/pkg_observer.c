@@ -147,8 +147,11 @@ int ksu_observer_init(void)
 #else
     g = fsnotify_alloc_group(&ksu_ops);
 #endif
-    if (IS_ERR(g))
-        return PTR_ERR(g);
+    if (IS_ERR(g)) {
+        ret = PTR_ERR(g);
+        g = NULL;
+        return ret;
+    }
 
     ret = watch_one_dir(&g_watch);
     pr_info("observer init done\n");
@@ -157,8 +160,12 @@ int ksu_observer_init(void)
 
 void __exit ksu_observer_exit(void)
 {
+    if (IS_ERR_OR_NULL(g))
+        return;
+
     unwatch_one_dir(&g_watch);
     // Wait for mark callbacks before module code is freed.
     fsnotify_destroy_group(g);
+    g = NULL;
     pr_info("observer exit done\n");
 }
