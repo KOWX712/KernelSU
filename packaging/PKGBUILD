@@ -1,0 +1,60 @@
+# Maintainer: KOWX712 <KOWX712@leecc0503@gmail.com>
+# Build the KernelSU out-of-tree kernel module as a DKMS package.
+#
+#   cd packaging && makepkg -srf && sudo pacman -U --noconfirm kernelsu-dkms-git-*.pkg.tar.*
+#                      # build, then install; the dkms alpm hooks automatically
+#                      # build the module for every installed kernel with headers
+#   sudo dkms install kernelsu/<pkgver> -k $(uname -r)   # (re)build for a specific kernel
+#
+# Sources are taken from this local git checkout (git HEAD), packed into the
+# DKMS source tree /usr/src/kernelsu-$pkgver with the real commit-count
+# KSU_VERSION baked into ksu_version (no synthetic .git repo needed).
+pkgname=kernelsu-dkms-git
+pkgver=3.3.2
+pkgrel=1
+pkgdesc="KernelSU out-of-tree kernel module (DKMS, Waydroid/non-Android)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/tiann/KernelSU"
+license=('GPL-3.0-only')
+depends=('dkms')
+makedepends=('git')
+source=()
+md5sums=()
+
+_pkgsrc="kernelsu-${pkgver}"
+
+prepare() {
+  # This PKGBUILD lives in packaging/; repo root is one level up.
+  local _repo="$startdir/.."
+  rm -rf "$srcdir/$_pkgsrc"
+  mkdir -p "$srcdir/$_pkgsrc"
+
+  # Copy tracked module sources only (git ls-files is deterministic and skips
+  # build artifacts / untracked files). Also pack root-level uapi/ because
+  # kernel/include/uapi is a relative symlink (../../uapi).
+  git -C "$_repo" ls-files -z kernel uapi |
+    (cd "$_repo" && tar --null -T - -cf -) |
+    tar -xf - -C "$srcdir/$_pkgsrc"
+
+  # Install DKMS config and keep PACKAGE_VERSION synced with $pkgver.
+  install -Dm644 "$startdir/dkms/dkms.conf" "$srcdir/$_pkgsrc/dkms.conf"
+  sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${pkgver}\"/" "$srcdir/$_pkgsrc/dkms.conf"
+
+  # Bake the real KSU_VERSION (30000 + full git commit count) so Kbuild reads it
+  # directly from ../ksu_version during DKMS builds without needing .git.
+  local _count
+  _count=$(git -C "$_repo" rev-list --count HEAD) || {
+    error "Failed to determine git commit count from $_repo"
+    return 1
+  }
+  if [ -z "$_count" ] || [ "$_count" -le 1 ]; then
+    warning "Git commit count is '${_count:-empty}' (shallow clone?); KSU_VERSION may be inaccurate"
+  fi
+  printf '%s\n' "$((30000 + _count))" > "$srcdir/$_pkgsrc/ksu_version"
+  msg2 "Baked KSU_VERSION=$((30000 + _count)) (commit count: $_count)"
+}
+
+package() {
+  install -dm755 "$pkgdir/usr/src/$_pkgsrc"
+  cp -a "$srcdir/$_pkgsrc/." "$pkgdir/usr/src/$_pkgsrc/"
+}
