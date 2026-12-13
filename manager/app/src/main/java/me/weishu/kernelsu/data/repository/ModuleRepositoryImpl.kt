@@ -49,7 +49,7 @@ class ModuleRepositoryImpl : ModuleRepository {
     }
 
     override suspend fun checkUpdate(module: Module): Result<ModuleUpdateInfo> = runCatching {
-        if (module.updateJson.isEmpty() || module.remove || module.update || !module.enabled) {
+        if (module.updateJson.isEmpty() || module.remove || !module.enabled) {
             return@runCatching ModuleUpdateInfo.Empty
         }
 
