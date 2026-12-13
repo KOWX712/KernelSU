@@ -268,6 +268,13 @@ fun ColorPaletteScreenMiuix(
                                 pm.setComponentEnabledSetting(disableComp, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
                             }
                         )
+                        SwitchPreference(
+                            title = stringResource(id = R.string.settings_scroll_animation),
+                            checked = uiState.scrollAnimation,
+                            onCheckedChange = { enabled ->
+                                actions.onSetScrollAnimation(enabled)
+                            }
+                        )
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             SwitchPreference(
                                 title = stringResource(id = R.string.settings_enable_blur),
