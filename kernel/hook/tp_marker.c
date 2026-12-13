@@ -7,6 +7,7 @@
 #include <linux/sched/task.h>
 
 #include "policy/allowlist.h"
+#include "infra/android_ns.h"
 #include "infra/unexported.h"
 #include "selinux/selinux.h"
 
@@ -80,8 +81,13 @@ void ksu_mark_running_process_locked(void)
     struct task_struct *p, *t;
     read_lock(ksu_tasklist_lock);
     for_each_process_thread (p, t) {
-        if (t->pid != 1 && !t->mm) {
-            // skip kernel threads, but always allow pid 1
+        if (!ksu_is_task_android_ns(t)) {
+            ksu_clear_task_tracepoint_flag(t);
+            continue;
+        }
+        bool is_init = ksu_is_ns_init(t);
+        if (!is_init && !t->mm) {
+            // skip kernel threads, but always allow namespace init (pid 1)
             continue;
         }
         int uid = task_uid(t).val;
@@ -89,8 +95,6 @@ void ksu_mark_running_process_locked(void)
         bool ksu_root_process = uid == 0 && is_task_ksu_domain(cred);
         bool is_zygote_process = is_zygote(cred);
         bool is_shell = uid == 2000;
-        // before boot completed, we shall mark init for marking zygote
-        bool is_init = t->pid == 1;
         if (ksu_root_process || is_zygote_process || is_shell || is_init || ksu_is_allow_uid(uid)) {
             ksu_set_task_tracepoint_flag(t);
         } else {

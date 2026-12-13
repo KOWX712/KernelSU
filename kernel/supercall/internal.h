@@ -14,6 +14,7 @@ bool allowed_for_su(void);
 
 long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void __user *argp);
 void ksu_supercall_dump_commands(void);
+void ksu_supercall_reset_events(void);
 void ksu_supercall_cleanup_state(void);
 
 #endif // __KSU_H_SUPERCALL_INTERNAL

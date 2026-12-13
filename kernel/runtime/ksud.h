@@ -10,6 +10,9 @@ void ksu_ksud_exit();
 
 void ksu_execve_hook_ksud(const struct pt_regs *regs);
 void ksu_execveat_hook_ksud(const struct pt_regs *regs);
+bool ksu_ksud_execve_active(void);
+void ksu_reset_ksud_status_atomic(void);
+void ksu_reset_ksud_status(void);
 void ksu_stop_input_hook_runtime(void);
 
 #endif

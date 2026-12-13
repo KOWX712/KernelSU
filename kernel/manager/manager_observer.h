@@ -7,11 +7,16 @@ static inline int ksu_observer_init(void)
     return 0;
 }
 
+static inline void ksu_observer_reset(void)
+{
+}
+
 static inline void ksu_observer_exit(void)
 {
 }
 #else
 int ksu_observer_init(void);
+void ksu_observer_reset(void);
 void ksu_observer_exit(void);
 #endif
 

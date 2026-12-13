@@ -66,9 +66,12 @@ void setup_groups(struct root_profile *profile, struct cred *cred)
 static bool has_call_to_spin_lock = false;
 #endif
 
-static void disable_seccomp(void)
+void ksu_disable_seccomp(void)
 {
     struct task_struct *fake;
+
+    if (current->seccomp.mode == 0 && !current->seccomp.filter)
+        return;
 
     fake = kmalloc(sizeof(*fake), GFP_KERNEL);
     if (!fake) {
@@ -193,7 +196,7 @@ int escape_with_root_profile(void)
 
     commit_creds(cred);
 
-    disable_seccomp();
+    ksu_disable_seccomp();
 
     if (profile->flags & FLAG_KSU_NO_NEW_PRIVS) {
         set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);

@@ -19,6 +19,7 @@
 #include "feature/kernel_umount.h"
 #include "manager/manager_identity.h"
 #include "selinux/selinux.h"
+#include "infra/android_ns.h"
 #include "infra/file_wrapper.h"
 #include "infra/unexported.h"
 #include "hook/tp_marker.h"
@@ -110,9 +111,12 @@ static int do_get_info_legacy(void __user *arg)
     return 0;
 }
 
+static bool services_started = false;
+static bool post_fs_data_event_lock = false;
+static bool boot_complete_event_lock = false;
+
 static int do_report_event(void __user *arg)
 {
-    static bool services_started = false;
     struct ksu_report_event_cmd cmd;
 
     if (copy_from_user(&cmd, arg, sizeof(cmd))) {
@@ -121,12 +125,10 @@ static int do_report_event(void __user *arg)
 
     switch (cmd.event) {
     case EVENT_POST_FS_DATA: {
-        static bool post_fs_data_lock = false;
-
         // Reset for emulated soft reboot
-        services_started = false;
-        if (!post_fs_data_lock) {
-            post_fs_data_lock = true;
+        WRITE_ONCE(services_started, false);
+        if (!READ_ONCE(post_fs_data_event_lock)) {
+            WRITE_ONCE(post_fs_data_event_lock, true);
             if (ksu_late_loaded) {
                 pr_info("post-fs-data skipped (late load)\n");
             } else {
@@ -137,9 +139,8 @@ static int do_report_event(void __user *arg)
         break;
     }
     case EVENT_BOOT_COMPLETED: {
-        static bool boot_complete_lock = false;
-        if (!boot_complete_lock) {
-            boot_complete_lock = true;
+        if (!READ_ONCE(boot_complete_event_lock)) {
+            WRITE_ONCE(boot_complete_event_lock, true);
             if (ksu_late_loaded) {
                 pr_info("boot_complete skipped (late load)\n");
             } else {
@@ -155,11 +156,11 @@ static int do_report_event(void __user *arg)
         break;
     }
     case EVENT_SERVICES: {
-        if (services_started) {
+        if (READ_ONCE(services_started)) {
             pr_info("services already started, skipping\n");
             return 0;
         }
-        services_started = true;
+        WRITE_ONCE(services_started, true);
         pr_info("services triggered\n");
         return 1;
     }
@@ -696,10 +697,16 @@ static int do_set_init_pgrp(void __user *arg)
 
     write_lock_irq(ksu_tasklist_lock);
     struct task_struct *p = current->group_leader;
-    struct pid *init_group = task_pgrp(&init_task);
+    struct task_struct *init_leader = &init_task;
+#ifdef CONFIG_KSU_NON_ANDROID
+    struct pid_namespace *pid_ns = task_active_pid_ns(current);
+    if (pid_ns && pid_ns->level > 0 && pid_ns->child_reaper)
+        init_leader = pid_ns->child_reaper;
+#endif
+    struct pid *init_group = task_pgrp(init_leader);
 
     err = -EPERM;
-    if (task_session(p) != task_session(&init_task))
+    if (task_session(p) != task_session(init_leader))
         goto out;
 
     err = 0;
@@ -1008,6 +1015,9 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void 
 {
     int i;
 
+    if (!ksu_is_current_android_ns())
+        return -EPERM;
+
 #ifdef CONFIG_KSU_DEBUG
     pr_info_ratelimited("ksu ioctl: cmd=0x%x from uid=%d\n", cmd, current_uid().val);
 #endif
@@ -1039,6 +1049,13 @@ void __init ksu_supercall_dump_commands(void)
     }
 }
 
+void ksu_supercall_reset_events(void)
+{
+    WRITE_ONCE(post_fs_data_event_lock, false);
+    WRITE_ONCE(boot_complete_event_lock, false);
+    WRITE_ONCE(services_started, false);
+}
+
 void ksu_supercall_cleanup_state(void)
 {
     struct mount_entry *entry, *tmp;
@@ -1050,4 +1067,5 @@ void ksu_supercall_cleanup_state(void)
         kfree(entry);
     }
     up_write(&mount_list_lock);
+    ksu_supercall_reset_events();
 }
