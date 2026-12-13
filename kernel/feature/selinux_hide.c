@@ -660,6 +660,10 @@ static int selinux_hide_feature_set(u64 value)
 {
     bool enable = value != 0;
     int ret = 0;
+
+    if (!ksu_selinux_initialized())
+        return enable ? -EOPNOTSUPP : 0;
+
     pr_info("selinux_hide: set to %d\n", enable);
     mutex_lock(&selinux_hide_mutex);
     ksu_selinux_hide_enabled = enable;
@@ -689,6 +693,9 @@ static const struct ksu_feature_handler selinux_hide_handler = {
 
 void ksu_selinux_hide_handle_second_stage()
 {
+    if (!ksu_selinux_initialized())
+        return;
+
     initialize_fake_status();
     // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
     if (fake_status) {
@@ -700,6 +707,9 @@ void ksu_selinux_hide_handle_second_stage()
 
 void ksu_selinux_hide_handle_post_fs_data()
 {
+    if (!ksu_selinux_initialized())
+        return;
+
     static_key_disable(&fake_status_initialize_key.key);
     if (!fake_status) {
         pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
@@ -733,6 +743,8 @@ void __init ksu_selinux_hide_init()
     if (ksu_register_feature_handler(&selinux_hide_handler)) {
         pr_err("Failed to register selinux_hide feature handler\n");
     }
+    if (!ksu_selinux_initialized())
+        return;
     if (ksu_late_loaded) {
         initialize_fake_status();
     } else {
@@ -744,6 +756,8 @@ void __init ksu_selinux_hide_init()
 void __exit ksu_selinux_hide_exit()
 {
     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+    if (!ksu_selinux_initialized())
+        return;
     mutex_lock(&selinux_hide_mutex);
     ksu_selinux_hide_enabled = false;
     if (ksu_selinux_hide_running) {

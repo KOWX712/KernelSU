@@ -92,8 +92,8 @@ void ksu_mark_running_process_locked(void)
         }
         int uid = task_uid(t).val;
         const struct cred *cred = get_task_cred(t);
-        bool ksu_root_process = uid == 0 && is_task_ksu_domain(cred);
-        bool is_zygote_process = is_zygote(cred);
+        bool ksu_root_process = uid == 0 && is_task_ksu_domain(t, cred);
+        bool is_zygote_process = is_task_zygote(t, cred);
         bool is_shell = uid == 2000;
         if (ksu_root_process || is_zygote_process || is_shell || is_init || ksu_is_allow_uid(uid)) {
             ksu_set_task_tracepoint_flag(t);

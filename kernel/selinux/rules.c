@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/version.h>
 #include <linux/lockdep.h>
+#include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
@@ -46,6 +47,20 @@ void apply_kernelsu_rules()
 {
     struct selinux_policy *pol, *old_pol;
     struct policydb *db;
+
+    if (!ksu_selinux_initialized()) {
+        pr_info("SELinux not initialized, skipping apply_kernelsu_rules\n");
+        return;
+    }
+#ifdef CONFIG_KSU_NON_ANDROID
+    {
+        u32 init_sid;
+        if (security_secctx_to_secid(INIT_CONTEXT, strlen(INIT_CONTEXT), &init_sid)) {
+            pr_info("SELinux policy is not Android policy, skipping apply_kernelsu_rules\n");
+            return;
+        }
+    }
+#endif
 
     if (!getenforce()) {
         pr_info("SELinux permissive or disabled, apply rules!\n");
@@ -446,6 +461,10 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
     int ret;
     int success_cmd_count;
     u32 cmd_index;
+
+    if (!ksu_selinux_use_android_policy()) {
+        return 0;
+    }
 
     if (!user_data || !data_len) {
         return -EINVAL;

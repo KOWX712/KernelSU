@@ -12,7 +12,9 @@
 #include <linux/uaccess.h>
 
 #include "arch.h"
+#ifdef KSU_HAS_SELINUX
 #include "avc.h"
+#endif
 #include "infra/unexported.h"
 
 #if defined(__aarch64__)
@@ -92,10 +94,12 @@ static inline struct file *ksu_filp_open_nonotify(const char *path, int flags)
     return f;
 }
 
+#ifdef KSU_HAS_SELINUX
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 #define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)
 #else
 #define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)
+#endif
 #endif
 
 #endif
