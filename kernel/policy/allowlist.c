@@ -25,6 +25,8 @@
 #include "policy/uid_policy.h"
 #include "uapi/supercall.h"
 #include "manager/manager_identity.h"
+#include <linux/module.h>
+#include "core/unload.h"
 #include "infra/su_mount_ns.h"
 #include "infra/unexported.h"
 #include "feature/shell_su_adb_only.h"
@@ -491,6 +493,12 @@ static void do_persistent_allow_list(struct callback_head *_cb)
     loff_t off = 0;
     int i;
 
+    if (ksu_is_unloading() || (current->flags & PF_EXITING)) {
+        kfree(_cb);
+        module_put(THIS_MODULE);
+        return;
+    }
+
     const struct cred *saved = override_creds(ksu_cred);
     struct file *fp = filp_open(KERNEL_SU_ALLOWLIST, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (IS_ERR(fp)) {
@@ -520,16 +528,21 @@ close_file:
 out:
     revert_creds(saved);
     kfree(_cb);
+    module_put(THIS_MODULE);
 }
 
 void ksu_persistent_allow_list()
 {
     struct task_struct *tsk;
 
+    if (ksu_is_unloading() || !try_module_get(THIS_MODULE))
+        return;
+
     rcu_read_lock();
     tsk = get_pid_task(find_vpid(1), PIDTYPE_PID);
     if (!tsk) {
         rcu_read_unlock();
+        module_put(THIS_MODULE);
         pr_err("save_allow_list find init task err\n");
         return;
     }
@@ -537,12 +550,14 @@ void ksu_persistent_allow_list()
 
     struct callback_head *cb = kzalloc(sizeof(struct callback_head), GFP_KERNEL);
     if (!cb) {
-        pr_err("save_allow_list alloc cb err\b");
+        pr_err("save_allow_list alloc cb err\n");
+        module_put(THIS_MODULE);
         goto put_task;
     }
     cb->func = do_persistent_allow_list;
     if (ksu_task_work_add(tsk, cb, TWA_RESUME)) {
         kfree(cb);
+        module_put(THIS_MODULE);
         pr_warn("save_allow_list add task_work failed\n");
     }
 

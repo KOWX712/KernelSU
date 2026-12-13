@@ -3,14 +3,12 @@
 
 #include "../syscall_hook.h"
 
-#include <linux/atomic.h>
-#include <linux/jiffies.h>
 #include <linux/kallsyms.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
-#include <linux/wait.h>
 #include <asm/cacheflush.h>
 #include <asm/unistd.h>
+#include "core/unload.h"
 #include "infra/symbol_resolver.h"
 #include "../patch_memory.h"
 #include "arch.h"
@@ -34,8 +32,6 @@ struct syscall_hook_entry {
 static DEFINE_MUTEX(hooked_entries_lock);
 static struct syscall_hook_entry hooked_entries[16];
 static int hooked_count = 0;
-static atomic_t ksu_dispatcher_inflight = ATOMIC_INIT(0);
-static DECLARE_WAIT_QUEUE_HEAD(ksu_dispatcher_wq);
 
 static int patch_syscall_table(int nr, syscall_fn_t fn)
 {
@@ -155,32 +151,28 @@ static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
 {
     long ret;
     int orig_nr;
-
-    atomic_inc(&ksu_dispatcher_inflight);
+    int srcu_idx;
 
     /* Restore the trap state before the real handler (and signal restart)
      * sees it. Do not use a user argument register as scratch storage.
      */
     orig_nr = ksu_riscv_restore_syscall((struct pt_regs *)regs, ksu_dispatcher_nr, __NR_syscalls);
-    if (orig_nr < 0) {
-        ret = orig_nr;
-        goto out;
-    }
+    if (orig_nr < 0)
+        return orig_nr;
 
-    if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
+    srcu_idx = ksu_unload_enter();
+    if (unlikely(ksu_is_unloading())) {
+        ret = ksu_syscall_table[orig_nr](regs);
+    } else if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
         ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
-        if (likely(fn)) {
+        if (likely(fn))
             ret = fn(orig_nr, regs);
-            goto out;
-        }
+        else
+            ret = ksu_syscall_table[orig_nr](regs);
+    } else {
+        ret = -ENOSYS;
     }
-
-    /* A hook may have been removed after sys_enter selected this dispatcher. */
-    ret = ksu_syscall_table[orig_nr](regs);
-
-out:
-    if (atomic_dec_and_test(&ksu_dispatcher_inflight))
-        wake_up(&ksu_dispatcher_wq);
+    ksu_unload_exit_section(srcu_idx);
     return ret;
 }
 
@@ -261,10 +253,7 @@ void __exit ksu_syscall_hook_exit(void)
     hooked_count = 0;
     mutex_unlock(&hooked_entries_lock);
 
-    synchronize_rcu();
-    if (!wait_event_timeout(ksu_dispatcher_wq, atomic_read(&ksu_dispatcher_inflight) == 0, msecs_to_jiffies(5000))) {
-        pr_warn("timed out waiting for %d in-flight syscall dispatches\n", atomic_read(&ksu_dispatcher_inflight));
-    }
+    ksu_unload_drain();
 
 clear_state:
     // Now that the syscall table is restored, clear internal state.
