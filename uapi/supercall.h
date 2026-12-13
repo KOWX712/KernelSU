@@ -224,6 +224,8 @@ static const __u32 KSU_LOOKUP_SYMBOLS_MAX = 1024;
 static const __u8 KSU_UMOUNT_WIPE = 0; /* ignore everything and wipe list */
 static const __u8 KSU_UMOUNT_ADD = 1; /* add entry (path + flags) */
 static const __u8 KSU_UMOUNT_DEL = 2; /* delete entry, strcmp */
+static const __u8 KSU_UMOUNT_GETSIZE = 107; /* get list size */
+static const __u8 KSU_UMOUNT_GETLIST = 108; /* get list */
 
 /* IOCTL command definitions */
 static const __u32 KSU_IOCTL_GRANT_ROOT = _IOC(_IOC_NONE, 'K', 1, 0);
