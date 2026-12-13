@@ -6,6 +6,7 @@
 #include "policy/feature.h"
 #include "sulog/event.h"
 #include "sulog/fd.h"
+#include "sulog/tiny_sulog.h"
 
 static bool ksu_sulog_enabled __read_mostly = false;
 
@@ -40,6 +41,8 @@ void __init ksu_sulog_init(void)
 {
     int ret;
 
+    tiny_sulog_init_heap(); // grab heap memory for sulog
+
     ksu_sulog_enabled = false;
 
     ret = ksu_register_feature_handler(&sulog_handler);
@@ -63,4 +66,5 @@ void __exit ksu_sulog_exit(void)
     ksu_sulog_fd_exit();
     ksu_sulog_events_exit();
     ksu_unregister_feature_handler(KSU_FEATURE_SULOG);
+    tiny_sulog_exit_heap();
 }

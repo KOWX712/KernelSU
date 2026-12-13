@@ -25,6 +25,7 @@
 #include "hook/syscall_hook.h"
 #include "supercall/supercall.h"
 #include "sulog/event.h"
+#include "sulog/tiny_sulog.h"
 #include "ksu.h"
 #include "util.h"
 
@@ -98,6 +99,7 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
         old_cred = override_creds(ksu_cred);
         if (is_ksud_exists()) {
+            write_sulog('a');
             pr_info("faccessat su->ksud!\n");
             orig_filename = *filename_user;
             *filename_user = ksud_user_path();
@@ -134,6 +136,7 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
         old_cred = override_creds(ksu_cred);
         if (is_ksud_exists()) {
             pr_info("newfstatat su->ksud!\n");
+            write_sulog('s');
             orig_filename = *filename_user;
             *filename_user = ksud_user_path();
             ret = ksu_syscall_table[orig_nr](regs);
@@ -186,6 +189,7 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
     if (likely(memcmp(path, su_path, sizeof(su_path))))
         goto do_orig_execve;
 
+    write_sulog('x');
     pr_info("sys_execve su found\n");
 
     tmp_fd = get_unused_fd_flags(O_CLOEXEC);
