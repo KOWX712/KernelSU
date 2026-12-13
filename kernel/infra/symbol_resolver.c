@@ -1,5 +1,7 @@
 #include <linux/bsearch.h>
+#include <linux/errno.h>
 #include <linux/kallsyms.h>
+#include <linux/kprobes.h>
 #include <linux/module.h>
 #include <linux/mm.h>
 #include <linux/sched/signal.h>
@@ -8,7 +10,83 @@
 #include <linux/string.h>
 #include <linux/version.h>
 
+#include "klog.h" // IWYU pragma: keep
+#include "infra/static_call.h"
 #include "infra/symbol_resolver.h"
+
+/*
+ * kallsyms_lookup_name() and its companion helpers are not exported to modules
+ * on modern kernels (>= 5.7). Bootstrap kallsyms_lookup_name via a temporary
+ * kprobe and dispatch all kallsyms helpers through static_call slots so calls
+ * remain IBT-safe on CONFIG_X86_KERNEL_IBT=y kernels.
+ */
+KSU_DEFINE_STATIC_CALL_NULL(ksu_sc_kallsyms_lookup_name, kallsyms_lookup_name);
+KSU_DEFINE_STATIC_CALL_NULL(ksu_sc_kallsyms_lookup, kallsyms_lookup);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+int ksu_sc_proto_kallsyms_on_each_symbol(int (*fn)(void *, const char *, unsigned long), void *data);
+#else
+int ksu_sc_proto_kallsyms_on_each_symbol(int (*fn)(void *, const char *, struct module *, unsigned long), void *data);
+#endif
+KSU_DEFINE_STATIC_CALL_NULL(ksu_sc_kallsyms_on_each_symbol, ksu_sc_proto_kallsyms_on_each_symbol);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#define HAVE_ON_EACH_MATCH_SYMBOL 1
+int ksu_sc_proto_kallsyms_on_each_match_symbol(int (*fn)(void *, unsigned long), const char *name, void *data);
+KSU_DEFINE_STATIC_CALL_NULL(ksu_sc_kallsyms_on_each_match_symbol, ksu_sc_proto_kallsyms_on_each_match_symbol);
+#else
+#define HAVE_ON_EACH_MATCH_SYMBOL 0
+#endif
+
+static int __init ksu_bootstrap_kallsyms(void)
+{
+    struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+    unsigned long addr;
+    int ret;
+
+    if (KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_lookup_name))
+        return 0;
+
+    ret = register_kprobe(&kp);
+    if (ret < 0) {
+        pr_err("failed to probe kallsyms_lookup_name: %d\n", ret);
+        return ret;
+    }
+    addr = (unsigned long)kp.addr;
+    unregister_kprobe(&kp);
+
+    if (!addr) {
+        pr_err("kallsyms_lookup_name not found\n");
+        return -ENOENT;
+    }
+    KSU_STATIC_CALL_UPDATE(ksu_sc_kallsyms_lookup_name, (typeof(&kallsyms_lookup_name))addr);
+
+    addr = KSU_STATIC_CALL(ksu_sc_kallsyms_lookup_name)("kallsyms_lookup");
+    if (!addr) {
+        pr_err("failed to resolve kallsyms_lookup\n");
+        return -ENOENT;
+    }
+    KSU_STATIC_CALL_UPDATE(ksu_sc_kallsyms_lookup, (typeof(&kallsyms_lookup))addr);
+
+    addr = KSU_STATIC_CALL(ksu_sc_kallsyms_lookup_name)("kallsyms_on_each_symbol");
+    if (addr) {
+        KSU_STATIC_CALL_UPDATE(ksu_sc_kallsyms_on_each_symbol, (typeof(&ksu_sc_proto_kallsyms_on_each_symbol))addr);
+    } else {
+        pr_warn("kallsyms_on_each_symbol not found!\n");
+    }
+
+#if HAVE_ON_EACH_MATCH_SYMBOL
+    addr = KSU_STATIC_CALL(ksu_sc_kallsyms_lookup_name)("kallsyms_on_each_match_symbol");
+    if (addr) {
+        KSU_STATIC_CALL_UPDATE(ksu_sc_kallsyms_on_each_match_symbol,
+                               (typeof(&ksu_sc_proto_kallsyms_on_each_match_symbol))addr);
+    } else {
+        pr_warn("kallsyms_on_each_match_symbol not found!\n");
+    }
+#endif
+
+    return 0;
+}
 
 // https://github.com/torvalds/linux/commit/89245600941e4e0f87d77f60ee269b5e61ef4e49
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -22,30 +100,8 @@ static const char cfi_suffix[] = ".cfi_jt";
 static const size_t cfi_suffix_len = sizeof(cfi_suffix) - 1;
 #endif
 
-// It's not guaranteed to have this symbol exist in 5.x kernel
-// https://github.com/torvalds/linux/commit/d721def7392a7348ffb9f3583b264239cbd3702c
-// https://github.com/gregkh/linux/commit/2aa861ec72908b4bdc20d74725dc1c8c71a8d214
-// https://github.com/gregkh/linux/commit/318a206633c248d876ea72f7133d2a2e50ad7e35
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
-#define ALWAYS_HAVE_ON_EACH_SYMBOL 1
-#else
-#define ALWAYS_HAVE_ON_EACH_SYMBOL 0
-#endif
-
-#if !ALWAYS_HAVE_ON_EACH_SYMBOL
-static int (*kallsyms_on_each_symbol_fn)(int (*fn)(void *, const char *, struct module *, unsigned long),
-                                         void *data) = NULL;
-#endif
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-#define HAVE_ON_EACH_MATCH_SYMBOL 1
-#else
-#define HAVE_ON_EACH_MATCH_SYMBOL 0
-#endif
-
 // https://github.com/torvalds/linux/commit/4dc533e0f2c04174e1ae4aa98e7cffc1c04b9998
 #if HAVE_ON_EACH_MATCH_SYMBOL
-static int (*kallsyms_on_each_match_symbol_fn)(int (*fn)(void *, unsigned long), const char *name, void *data) = NULL;
 static int find_kernel_symbol_exact_cb(void *data, unsigned long addr)
 {
     *(unsigned long *)data = addr;
@@ -59,21 +115,33 @@ struct ksu_lookup_symbol_ctx {
     void *match;
 };
 
+unsigned long __nocfi ksu_kallsyms_lookup_any(const char *symbol_name)
+{
+    if (unlikely(!KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_lookup_name)))
+        return 0;
+    return KSU_STATIC_CALL(ksu_sc_kallsyms_lookup_name)(symbol_name);
+}
+
 unsigned long __nocfi find_kernel_symbol_exact(const char *symbol_name)
 {
     unsigned long addr = 0;
 #if HAVE_ON_EACH_MATCH_SYMBOL
-    if (likely(kallsyms_on_each_match_symbol_fn)) {
-        kallsyms_on_each_match_symbol_fn(find_kernel_symbol_exact_cb, symbol_name, &addr);
+    if (likely(KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_on_each_match_symbol))) {
+        KSU_STATIC_CALL(ksu_sc_kallsyms_on_each_match_symbol)(find_kernel_symbol_exact_cb, symbol_name, &addr);
         return addr;
     }
 #endif
     char *module_name = NULL;
     char buf[KSYM_SYMBOL_LEN];
 
-    addr = kallsyms_lookup_name(symbol_name);
+    if (unlikely(!KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_lookup_name)))
+        return 0;
+    addr = KSU_STATIC_CALL(ksu_sc_kallsyms_lookup_name)(symbol_name);
+    if (!addr)
+        return 0;
     // check if it is kernel symbol
-    kallsyms_lookup(addr, NULL, NULL, &module_name, buf);
+    if (KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_lookup))
+        KSU_STATIC_CALL(ksu_sc_kallsyms_lookup)(addr, NULL, NULL, &module_name, buf);
     if (unlikely(module_name)) {
         pr_warn("ignore symbol %s of module %s\n", symbol_name, module_name);
         return 0;
@@ -132,14 +200,9 @@ static __nocfi void *resolve_symbol_variant(const char *symbol_name, size_t symb
         .symbol_len = symbol_len,
     };
 
-#if !ALWAYS_HAVE_ON_EACH_SYMBOL
-    if (kallsyms_on_each_symbol_fn) {
-        kallsyms_on_each_symbol_fn(lookup_symbol_variant_cb, &ctx);
+    if (KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_on_each_symbol)) {
+        KSU_STATIC_CALL(ksu_sc_kallsyms_on_each_symbol)(lookup_symbol_variant_cb, &ctx);
     }
-    // TODO: iterate kallsyms by sprint_symbol
-#else
-    kallsyms_on_each_symbol(lookup_symbol_variant_cb, &ctx);
-#endif
     return ctx.match;
 }
 
@@ -272,14 +335,14 @@ static __nocfi int ksu_batch_lookup_indexed(struct ksu_batch_ctx *ctx)
 {
     u32 i;
 
-    if (!kallsyms_on_each_match_symbol_fn)
+    if (!KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_on_each_match_symbol))
         return 0;
     for (i = 0; i < ctx->count && ctx->remaining; i++) {
         struct ksu_batch_entry *e = &ctx->entries[i];
 
         if (e->addr)
             continue;
-        kallsyms_on_each_match_symbol_fn(ksu_first_match_cb, e->name, &e->addr);
+        KSU_STATIC_CALL(ksu_sc_kallsyms_on_each_match_symbol)(ksu_first_match_cb, e->name, &e->addr);
         if (!e->addr)
             continue;
         ctx->remaining--;
@@ -339,9 +402,8 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
 #endif
 
     if (ret >= 0 && ctx->remaining) {
-#if !ALWAYS_HAVE_ON_EACH_SYMBOL
-        if (kallsyms_on_each_symbol_fn) {
-            ret = kallsyms_on_each_symbol_fn(ksu_batch_cb, ctx);
+        if (KSU_STATIC_CALL_QUERY(ksu_sc_kallsyms_on_each_symbol)) {
+            ret = KSU_STATIC_CALL(ksu_sc_kallsyms_on_each_symbol)(ksu_batch_cb, ctx);
         } else {
             // No kallsyms walker: fall back to exact per-name lookups.
             for (i = 0; i < n; i++) {
@@ -355,9 +417,6 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
                 cond_resched();
             }
         }
-#else
-        ret = kallsyms_on_each_symbol(ksu_batch_cb, ctx);
-#endif
     }
 
     if (ret >= 0) {
@@ -374,18 +433,7 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
     return ret;
 }
 
-void __init ksu_init_symbol_resolver()
+int __init ksu_init_symbol_resolver(void)
 {
-#if !ALWAYS_HAVE_ON_EACH_SYMBOL
-    kallsyms_on_each_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_symbol");
-    if (!kallsyms_on_each_symbol_fn) {
-        pr_warn("kallsyms_on_each_symbol not found!\n");
-    }
-#endif
-#if HAVE_ON_EACH_MATCH_SYMBOL
-    kallsyms_on_each_match_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_match_symbol");
-    if (!kallsyms_on_each_match_symbol_fn) {
-        pr_warn("kallsyms_on_each_match_symbol not found!\n");
-    }
-#endif
+    return ksu_bootstrap_kallsyms();
 }
