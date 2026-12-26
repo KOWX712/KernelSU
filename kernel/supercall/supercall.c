@@ -4,6 +4,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/kprobes.h>
+#include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/slab.h>
 #include <linux/syscalls.h>
@@ -14,6 +15,7 @@
 #include "uapi/supercall.h"
 #include "supercall/internal.h"
 #include "arch.h"
+#include "core/unload.h"
 #include "infra/android_ns.h"
 #include "infra/unexported.h"
 #include "util.h"
@@ -104,15 +106,19 @@ bool ksu_is_su_session_fd(const struct file *filp)
 static void ksu_install_fd_tw_func(struct callback_head *cb)
 {
     struct ksu_install_fd_tw *tw = container_of(cb, struct ksu_install_fd_tw, cb);
-    int fd = ksu_install_fd();
 
-    pr_info("[%d] install ksu fd: %d\n", current->pid, fd);
-    if (copy_to_user(tw->outp, &fd, sizeof(fd))) {
-        pr_err("install ksu fd reply err\n");
-        ksu_close_fd(fd);
+    if (!ksu_is_unloading() && !(current->flags & PF_EXITING)) {
+        int fd = ksu_install_fd();
+
+        pr_info("[%d] install ksu fd: %d\n", current->pid, fd);
+        if (copy_to_user(tw->outp, &fd, sizeof(fd))) {
+            pr_err("install ksu fd reply err\n");
+            ksu_close_fd(fd);
+        }
     }
 
     kfree(tw);
+    module_put(THIS_MODULE);
 }
 
 static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
@@ -120,7 +126,7 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     struct pt_regs *real_regs;
     int magic1, magic2;
 
-    if (!ksu_is_current_android_ns())
+    if (ksu_is_unloading() || !ksu_is_current_android_ns())
         return 0;
 
     real_regs = PT_REAL_REGS(regs);
@@ -131,15 +137,21 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
         struct ksu_install_fd_tw *tw;
         unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs);
 
-        tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-        if (!tw)
+        if (!try_module_get(THIS_MODULE))
             return 0;
+
+        tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+        if (!tw) {
+            module_put(THIS_MODULE);
+            return 0;
+        }
 
         tw->outp = (int __user *)arg4;
         tw->cb.func = ksu_install_fd_tw_func;
 
         if (ksu_task_work_add(current, &tw->cb, TWA_RESUME)) {
             kfree(tw);
+            module_put(THIS_MODULE);
             pr_warn("install fd add task_work failed\n");
         }
     }
