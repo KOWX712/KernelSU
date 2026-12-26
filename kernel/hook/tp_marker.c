@@ -6,6 +6,7 @@
 #include <linux/sched/signal.h>
 
 #include "policy/allowlist.h"
+#include "infra/unexported.h"
 #include "selinux/selinux.h"
 
 static DEFINE_SPINLOCK(tracepoint_reg_lock);
@@ -45,11 +46,11 @@ void ksu_set_only_listener_locked(bool only_listener)
 
     // Preserve manual marks when another listener joins or leaves
     WRITE_ONCE(ksu_only_listener, only_listener);
-    read_lock(&tasklist_lock);
+    read_lock(ksu_tasklist_lock);
     for_each_process_thread (p, t) {
         set_syscall_tracepoint(t, !only_listener || ksu_task_marked(t));
     }
-    read_unlock(&tasklist_lock);
+    read_unlock(ksu_tasklist_lock);
 }
 
 void ksu_mark_task(struct task_struct *t, bool mark)
@@ -78,11 +79,11 @@ static void handle_process_mark(bool mark)
 {
     struct task_struct *p, *t;
 
-    read_lock(&tasklist_lock);
+    read_lock(ksu_tasklist_lock);
     for_each_process_thread (p, t) {
         ksu_mark_task(t, mark);
     }
-    read_unlock(&tasklist_lock);
+    read_unlock(ksu_tasklist_lock);
 }
 
 void ksu_mark_all_process(void)
@@ -101,7 +102,7 @@ void ksu_mark_running_process(void)
     unsigned long flags;
 
     ksu_tp_marker_lock(&flags);
-    read_lock(&tasklist_lock);
+    read_lock(ksu_tasklist_lock);
     for_each_process_thread (p, t) {
         if (t->pid != 1 && !t->mm) {
             // skip kernel threads, but always allow pid 1
@@ -117,7 +118,7 @@ void ksu_mark_running_process(void)
         ksu_mark_task(t, ksu_root_process || is_zygote_process || is_shell || is_init || ksu_is_allow_uid(uid));
         put_cred(cred);
     }
-    read_unlock(&tasklist_lock);
+    read_unlock(ksu_tasklist_lock);
     ksu_tp_marker_unlock(&flags);
 }
 
@@ -129,7 +130,7 @@ int ksu_get_task_mark(pid_t pid)
     int marked = -ESRCH;
 
     rcu_read_lock();
-    task = find_task_by_vpid(pid);
+    task = ksu_find_task_by_vpid(pid);
     if (task)
         marked = ksu_task_marked(task);
     rcu_read_unlock();
@@ -145,7 +146,7 @@ int ksu_set_task_mark(pid_t pid, bool mark)
     int ret = -ESRCH;
 
     rcu_read_lock();
-    task = find_task_by_vpid(pid);
+    task = ksu_find_task_by_vpid(pid);
     if (task) {
         ksu_mark_task(task, mark);
         ret = 0;
