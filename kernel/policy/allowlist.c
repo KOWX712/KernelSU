@@ -16,12 +16,15 @@
 #include <linux/compiler_types.h>
 #include <linux/hashtable.h>
 #include <linux/kref.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
 
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
 #include "runtime/ksud_boot.h"
 #include "selinux/selinux.h"
 #include "policy/allowlist.h"
+#include "policy/app_profile.h"
 #include "policy/uid_policy.h"
 #include "uapi/supercall.h"
 #include "manager/manager_identity.h"
@@ -481,8 +484,7 @@ bool ksu_get_allow_list(int *array, u16 length, u16 *out_length, u16 *out_total,
     return true;
 }
 
-// TODO: move to kernel thread or work queue
-static void do_persistent_allow_list(struct callback_head *_cb)
+static inline void do_persistent_allow_list()
 {
     u32 magic = FILE_MAGIC;
     u32 version = FILE_FORMAT_VERSION;
@@ -508,45 +510,87 @@ static void do_persistent_allow_list(struct callback_head *_cb)
         goto close_file;
     }
 
-    mutex_lock(&ksu_uid_policy_mutex);
     hash_for_each (allow_list, i, p, list) {
         kernel_write(fp, &p->profile, sizeof(p->profile), &off);
     }
-    mutex_unlock(&ksu_uid_policy_mutex);
 
 close_file:
     filp_close(fp, 0);
 out:
     revert_creds(saved);
-    kfree(_cb);
+}
+
+static DEFINE_MUTEX(allowlist_persist_lock);
+static struct task_struct *allowlist_persist_task;
+static bool allowlist_persist_running;
+static bool allowlist_persist_pending;
+static bool allowlist_exiting;
+
+static int persistent_allow_list_pre(void *data)
+{
+    pr_info("do_persistent_allow_list: pid: %d started\n", current->pid);
+
+    for (;;) {
+        mutex_lock(&allowlist_persist_lock);
+        if (!allowlist_persist_pending || allowlist_exiting) {
+            allowlist_persist_pending = false;
+            allowlist_persist_running = false;
+            mutex_unlock(&allowlist_persist_lock);
+            break;
+        }
+        allowlist_persist_pending = false;
+        mutex_unlock(&allowlist_persist_lock);
+
+        /*
+         * repurpose the mutex that was inside do_persistent_allow_list
+         * this way we get a single instance access.
+         */
+        mutex_lock(&ksu_uid_policy_mutex);
+        if (!READ_ONCE(allowlist_exiting))
+            do_persistent_allow_list();
+        mutex_unlock(&ksu_uid_policy_mutex);
+    }
+
+    pr_info("do_persistent_allow_list: pid: %d exit\n", current->pid);
+
+    return 0;
 }
 
 void ksu_persistent_allow_list()
 {
     struct task_struct *tsk;
 
-    rcu_read_lock();
-    tsk = get_pid_task(find_vpid(1), PIDTYPE_PID);
-    if (!tsk) {
-        rcu_read_unlock();
-        pr_err("save_allow_list find init task err\n");
+    mutex_lock(&allowlist_persist_lock);
+    if (allowlist_exiting) {
+        mutex_unlock(&allowlist_persist_lock);
         return;
     }
-    rcu_read_unlock();
 
-    struct callback_head *cb = kzalloc(sizeof(struct callback_head), GFP_KERNEL);
-    if (!cb) {
-        pr_err("save_allow_list alloc cb err\b");
-        goto put_task;
-    }
-    cb->func = do_persistent_allow_list;
-    if (task_work_add(tsk, cb, TWA_RESUME)) {
-        kfree(cb);
-        pr_warn("save_allow_list add task_work failed\n");
+    allowlist_persist_pending = true;
+    if (allowlist_persist_running) {
+        mutex_unlock(&allowlist_persist_lock);
+        return;
     }
 
-put_task:
-    put_task_struct(tsk);
+    if (allowlist_persist_task) {
+        kthread_stop(allowlist_persist_task);
+        put_task_struct(allowlist_persist_task);
+        allowlist_persist_task = NULL;
+    }
+
+    tsk = kthread_create(persistent_allow_list_pre, NULL, "allowlist");
+    if (IS_ERR(tsk)) {
+        allowlist_persist_pending = false;
+        mutex_unlock(&allowlist_persist_lock);
+        pr_err("save_allow_list create kthread failed: %ld\n", PTR_ERR(tsk));
+        return;
+    }
+
+    get_task_struct(tsk);
+    allowlist_persist_task = tsk;
+    allowlist_persist_running = true;
+    wake_up_process(tsk);
+    mutex_unlock(&allowlist_persist_lock);
 }
 
 static void migrate_profile(u32 version, struct app_profile *profile)
@@ -687,7 +731,21 @@ void __exit ksu_allowlist_exit(void)
 {
     struct perm_data *np = NULL;
     struct hlist_node *tmp;
+    struct task_struct *tsk;
     int i;
+
+    mutex_lock(&allowlist_persist_lock);
+    WRITE_ONCE(allowlist_exiting, true);
+    allowlist_persist_pending = false;
+    tsk = allowlist_persist_task;
+    allowlist_persist_task = NULL;
+    allowlist_persist_running = false;
+    mutex_unlock(&allowlist_persist_lock);
+
+    if (tsk) {
+        kthread_stop(tsk);
+        put_task_struct(tsk);
+    }
 
     // free allowlist
     mutex_lock(&ksu_uid_policy_mutex);
