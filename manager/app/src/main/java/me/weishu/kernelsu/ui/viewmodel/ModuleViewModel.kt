@@ -298,7 +298,7 @@ class ModuleViewModel(
                 }
             },
             { if (state.sortActionFirst) !(it.hasWebUi || it.hasActionScript) else 0 },
-        ).thenBy(Collator.getInstance(Locale.getDefault()), Module::id)
+        ).thenBy(Collator.getInstance(Locale.getDefault()), Module::name)
     }
 
     private suspend fun loadModuleList(resort: Boolean): Boolean {
