@@ -43,11 +43,23 @@ kernelsu-objs += policy/uid_policy.o
 kernelsu-objs += runtime/boot_event.o
 kernelsu-objs += runtime/ksud_integration.o
 
+ifeq ($(CONFIG_SECURITY_SELINUX),y)
+ifneq ($(wildcard $(srctree)/security/selinux/include/objsec.h),)
+ifneq ($(CONFIG_KSU_SELINUX),n)
+KSU_HAS_SELINUX := y
+endif
+endif
+endif
+
+kernelsu-objs += selinux/selinux.o
+ifeq ($(KSU_HAS_SELINUX),y)
+ccflags-y += -DKSU_HAS_SELINUX=1
 kernelsu-objs += infra/btf_parser.o
 kernelsu-objs += selinux/inode.o
-kernelsu-objs += selinux/selinux.o
 kernelsu-objs += selinux/rules.o
 kernelsu-objs += selinux/sepolicy.o
+kernelsu-objs += feature/selinux_hide.o
+endif
 
 kernelsu-objs += sulog/event.o
 kernelsu-objs += sulog/fd.o
@@ -57,8 +69,6 @@ kernelsu-objs += supercall/perm.o
 kernelsu-objs += supercall/supercall.o
 
 kernelsu-objs += feature/adb_root.o
-
-kernelsu-objs += feature/selinux_hide.o
 kernelsu-objs += feature/shell_su_adb_only.o
 
 ifdef KBUILD_EXTMOD
@@ -79,8 +89,11 @@ ccflags-y += -DCONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=1
 endif
 endif
 
+ifeq ($(KSU_HAS_SELINUX),y)
 ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
-ccflags-y += -I$(objtree)/security/selinux -include $(srctree)/include/uapi/asm-generic/errno.h
+ccflags-y += -I$(objtree)/security/selinux
+endif
+ccflags-y += -include $(srctree)/include/uapi/asm-generic/errno.h
 
 ifneq ($(KBUILD_EXTMOD),)
 # 6.18 exports the external module source as srcroot when M/MO are used.

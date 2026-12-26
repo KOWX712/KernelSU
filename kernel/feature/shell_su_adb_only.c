@@ -35,7 +35,7 @@ static bool has_trusted_ancestor(void)
     for (t = current; ksu_is_task_android_ns(t) && !ksu_is_ns_init(t) && t->pid > 1 && depth < MAX_ANCESTOR_DEPTH;
          t = rcu_dereference(t->real_parent), depth++) {
         const struct cred *cred = __task_cred(t);
-        if (is_adbd(cred) || is_task_ksu_domain(cred)) {
+        if (is_task_adbd(t, cred) || is_task_ksu_domain(t, cred)) {
             found = true;
             break;
         }
