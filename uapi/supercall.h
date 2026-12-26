@@ -19,6 +19,9 @@ static const __u32 KERNEL_SU_UAPI_VERSION = 7;
 static const __u32 KSU_INSTALL_MAGIC1 = 0xDEADBEEF;
 static const __u32 KSU_INSTALL_MAGIC2 = 0xCAFEBABE;
 
+/* Downstream sys_reboot extension magic numbers */
+static const __u32 CHANGE_MANAGER_UID = 10006;
+
 struct ksu_become_daemon_cmd {
     __u8 token[65]; /* Input: daemon token (null-terminated) */
 };
