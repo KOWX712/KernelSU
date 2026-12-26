@@ -25,6 +25,7 @@ static const __u32 GET_SULOG_DUMP = 10009; /* sulogv1 placeholder */
 static const __u32 GET_SULOG_DUMP_V2 = 10010; /* get sulog dump, max, last 250 escalations */
 static const __u32 CHANGE_KSUVER = 10011; /* change ksu version */
 static const __u32 CHANGE_SPOOF_UNAME = 10012; /* spoof uname */
+static const __u32 CHANGE_KSUFLAGS = 10013; /* change ksuflags */
 
 struct ksu_become_daemon_cmd {
     __u8 token[65]; /* Input: daemon token (null-terminated) */
