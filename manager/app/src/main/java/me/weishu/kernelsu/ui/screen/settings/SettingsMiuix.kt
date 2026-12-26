@@ -144,6 +144,33 @@ fun SettingPagerMiuix(
                         }
                     }
 
+                    if (uiState.isToolkitInstalled || uiState.isKpatchNextInstalled) KsuIsValid {
+                        Card(
+                            modifier = Modifier
+                                .padding(top = 12.dp)
+                                .fillMaxWidth(),
+                        ) {
+                            if (uiState.isToolkitInstalled) {
+                                ArrowPreference(
+                                    title = stringResource(R.string.settings_kernelsu_toolkit),
+                                    summary = stringResource(R.string.settings_kernelsu_toolkit_summary),
+                                    onClick = {
+                                        actions.onOpenWebUi("ksu_toolkit", "KernelSU Toolkit")
+                                    }
+                                )
+                            }
+                            if (uiState.isKpatchNextInstalled) {
+                                ArrowPreference(
+                                    title = stringResource(R.string.settings_kpatch_next),
+                                    summary = stringResource(R.string.settings_kpatch_next_summary),
+                                    onClick = {
+                                        actions.onOpenWebUi("KPatch-Next", "KPatch-Next")
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     KsuIsValid {
                         Card(
                             modifier = Modifier
