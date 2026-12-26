@@ -23,6 +23,7 @@
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
+#include "infra/android_ns.h"
 #include "infra/unexported.h"
 #include "runtime/ksud.h"
 #include "runtime/ksud_boot.h"
@@ -149,19 +150,25 @@ fail:
     return false;
 }
 
+static bool first_zygote = true;
+static bool init_second_stage_executed = false;
+
+bool ksu_ksud_execve_active(void)
+{
+    return READ_ONCE(first_zygote) || !READ_ONCE(init_second_stage_executed);
+}
+
 void ksu_handle_execveat_ksud(const char *path, struct user_arg_ptr *argv)
 {
     static const char app_process[] = "/system/bin/app_process";
-    static bool first_zygote = true;
 
     /* This applies to versions Android 10+ */
     static const char system_bin_init[] = "/system/bin/init";
-    static bool init_second_stage_executed = false;
 
     // https://cs.android.com/android/platform/superproject/+/android-16.0.0_r2:system/core/init/main.cpp;l=77
     if (unlikely(!memcmp(path, system_bin_init, sizeof(system_bin_init) - 1) && argv)) {
         char buf[16];
-        if (!init_second_stage_executed && check_argv(*argv, 1, "second_stage", buf, sizeof(buf))) {
+        if (!READ_ONCE(init_second_stage_executed) && check_argv(*argv, 1, "second_stage", buf, sizeof(buf))) {
             pr_info("/system/bin/init second_stage executed\n");
             ksu_preinit_release();
             ksu_selinux_hide_handle_second_stage();
@@ -170,18 +177,20 @@ void ksu_handle_execveat_ksud(const char *path, struct user_arg_ptr *argv)
             setup_ksu_cred();
             // after apply_kernelsu_rules, so that selinux_hide has its sepolicy backup
             ksu_feature_apply_forced();
-            init_second_stage_executed = true;
+            WRITE_ONCE(init_second_stage_executed, true);
         }
     }
 
-    if (unlikely(first_zygote && !memcmp(path, app_process, sizeof(app_process) - 1) && argv)) {
+    if (unlikely(READ_ONCE(first_zygote) && !memcmp(path, app_process, sizeof(app_process) - 1) && argv)) {
         char buf[16];
         if (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf))) {
-            pr_info("exec zygote, /data prepared, second_stage: %d\n", init_second_stage_executed);
+            pr_info("exec zygote, /data prepared, second_stage: %d\n", READ_ONCE(init_second_stage_executed));
             ksu_preinit_release();
             on_post_fs_data();
-            first_zygote = false;
+            WRITE_ONCE(first_zygote, false);
+#ifndef CONFIG_KSU_NON_ANDROID
             ksu_stop_ksud_execve_hook();
+#endif
         }
     }
 }
@@ -221,9 +230,17 @@ static struct file *open_module_rc(const char **chosen_path)
     return f;
 }
 
+static bool module_rc_loaded = false;
+
+static void free_module_rc(void)
+{
+    kvfree(module_rc_buf);
+    module_rc_buf = NULL;
+    module_rc_len = 0;
+}
+
 static void load_module_rc_once(void)
 {
-    static bool loaded = false;
     struct file *f;
     const char *path = NULL;
     loff_t pos = 0;
@@ -231,9 +248,9 @@ static void load_module_rc_once(void)
     size_t fsize;
     const struct cred *old_cred;
 
-    if (loaded)
+    if (READ_ONCE(module_rc_loaded))
         return;
-    loaded = true;
+    WRITE_ONCE(module_rc_loaded, true);
     if (ksu_no_custom_rc) {
         pr_info("custom rc is disabled\n");
         return;
@@ -258,6 +275,9 @@ static void load_module_rc_once(void)
         goto out_close_file;
     }
 
+    if (module_rc_buf)
+        free_module_rc();
+
     module_rc_buf = kvmalloc(fsize, GFP_KERNEL);
     if (!module_rc_buf) {
         pr_err("module rc: alloc %zu failed\n", fsize);
@@ -281,13 +301,6 @@ out_close_file:
 
 out_revert_creds:
     revert_creds(old_cred);
-}
-
-static void free_module_rc(void)
-{
-    kvfree(module_rc_buf);
-    module_rc_buf = NULL;
-    module_rc_len = 0;
 }
 
 // https://cs.android.com/android/platform/superproject/main/+/main:system/core/init/parser.cpp;l=144;drc=61197364367c9e404c7da6900658f1b16c42d0da
@@ -405,6 +418,10 @@ append_module_rc:
 
 static bool is_init_rc(struct file *fp)
 {
+    if (!ksu_is_current_android_ns()) {
+        return false;
+    }
+
     if (strcmp(current->comm, "init")) {
         // we are only interest in `init` process
         return false;
@@ -429,6 +446,8 @@ static bool is_init_rc(struct file *fp)
     return true;
 }
 
+static bool init_rc_hooked = false;
+
 static void ksu_install_rc_hook(struct file *file)
 {
     if (!is_init_rc(file)) {
@@ -436,13 +455,12 @@ static void ksu_install_rc_hook(struct file *file)
     }
 
     // we only process the first read
-    static bool rc_hooked = false;
-    if (rc_hooked) {
+    if (READ_ONCE(init_rc_hooked)) {
         // we don't need these hooks, unregister it!
 
         return;
     }
-    rc_hooked = true;
+    WRITE_ONCE(init_rc_hooked, true);
     stop_init_rc_hook();
 
     // now we can sure that the init process is reading
@@ -589,37 +607,8 @@ void ksu_execveat_hook_ksud(const struct pt_regs *regs)
     ksu_execve_hook_ksud_common(filename_user, argv_user);
 }
 
-static long (*orig_sys_read)(const struct pt_regs *regs);
-static long ksu_sys_read(const struct pt_regs *regs)
+static long ksu_do_sys_fstat_post(bool is_rc, void __user *statbuf, long ret)
 {
-    unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
-    char __user **buf_ptr = (char __user **)&PT_REGS_PARM2(regs);
-    size_t *count_ptr = (size_t *)&PT_REGS_PARM3(regs);
-
-    ksu_handle_sys_read(fd, buf_ptr, count_ptr);
-    return orig_sys_read(regs);
-}
-
-static long (*orig_sys_fstat)(const struct pt_regs *regs);
-static long ksu_sys_fstat(const struct pt_regs *regs)
-{
-    unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
-    void __user *statbuf = (void __user *)PT_REGS_PARM2(regs);
-    bool is_rc = false;
-    long ret;
-
-    struct file *file = fget(fd);
-    if (file) {
-        if (is_init_rc(file)) {
-            pr_info("stat init.rc");
-            is_rc = true;
-            load_module_rc_once();
-        }
-        fput(file);
-    }
-
-    ret = orig_sys_fstat(regs);
-
     if (is_rc) {
         void __user *st_size_ptr = statbuf + offsetof(struct stat, st_size);
         long size, new_size;
@@ -640,6 +629,98 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
     return ret;
 }
 
+static bool ksu_prepare_fstat_rc(unsigned int fd)
+{
+    bool is_rc = false;
+    struct file *file = fget(fd);
+    if (file) {
+        if (is_init_rc(file)) {
+            pr_info("stat init.rc");
+            is_rc = true;
+            load_module_rc_once();
+        }
+        fput(file);
+    }
+    return is_rc;
+}
+
+#ifdef CONFIG_KSU_NON_ANDROID
+/*
+ * On non-Android hosts (Waydroid), hook __NR_read and __NR_fstat through the
+ * namespace-scoped syscall tracepoint dispatcher instead of patching the global
+ * sys_call_table entries. Host processes never enter these hooks and blocking
+ * host read() syscalls never pin kernelsu.ko text on rmmod.
+ */
+static long __nocfi ksu_hook_read(int orig_nr, const struct pt_regs *regs)
+{
+    if (ksu_is_current_android_ns() && !READ_ONCE(init_rc_hooked)) {
+        unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
+        char __user **buf_ptr = (char __user **)&PT_REGS_PARM2(regs);
+        size_t *count_ptr = (size_t *)&PT_REGS_PARM3(regs);
+
+        ksu_handle_sys_read(fd, buf_ptr, count_ptr);
+    }
+    return ksu_syscall_table[orig_nr](regs);
+}
+
+static long __nocfi ksu_hook_fstat(int orig_nr, const struct pt_regs *regs)
+{
+    bool is_rc = false;
+    void __user *statbuf = (void __user *)PT_REGS_PARM2(regs);
+    long ret;
+
+    if (ksu_is_current_android_ns() && !READ_ONCE(init_rc_hooked))
+        is_rc = ksu_prepare_fstat_rc(PT_REGS_SYSCALL_PARM1(regs));
+
+    ret = ksu_syscall_table[orig_nr](regs);
+    return ksu_do_sys_fstat_post(is_rc, statbuf, ret);
+}
+
+static void start_init_rc_hook(void)
+{
+    if (!ksu_has_syscall_hook(__NR_read))
+        ksu_register_syscall_hook(__NR_read, ksu_hook_read);
+    if (!ksu_has_syscall_hook(__NR_fstat))
+        ksu_register_syscall_hook(__NR_fstat, ksu_hook_fstat);
+}
+
+static void stop_init_rc_hook(void)
+{
+    ksu_unregister_syscall_hook(__NR_read);
+    ksu_unregister_syscall_hook(__NR_fstat);
+    pr_info("unregister init_rc syscall hook\n");
+}
+#else
+static long (*orig_sys_read)(const struct pt_regs *regs);
+static long ksu_sys_read(const struct pt_regs *regs)
+{
+    unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
+    char __user **buf_ptr = (char __user **)&PT_REGS_PARM2(regs);
+    size_t *count_ptr = (size_t *)&PT_REGS_PARM3(regs);
+
+    ksu_handle_sys_read(fd, buf_ptr, count_ptr);
+    return orig_sys_read(regs);
+}
+
+static long (*orig_sys_fstat)(const struct pt_regs *regs);
+static long ksu_sys_fstat(const struct pt_regs *regs)
+{
+    unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
+    void __user *statbuf = (void __user *)PT_REGS_PARM2(regs);
+    bool is_rc = ksu_prepare_fstat_rc(fd);
+    long ret = orig_sys_fstat(regs);
+
+    return ksu_do_sys_fstat_post(is_rc, statbuf, ret);
+}
+
+static void stop_init_rc_hook(void)
+{
+    ksu_syscall_table_unhook(__NR_read);
+    ksu_syscall_table_unhook(__NR_fstat);
+    pr_info("unregister init_rc syscall hook\n");
+}
+#endif
+
 static int input_handle_event_handler_pre(struct kprobe *p, struct pt_regs *regs)
 {
     unsigned int *type = (unsigned int *)&PT_REGS_PARM2(regs);
@@ -658,13 +739,6 @@ static void do_stop_input_hook(struct work_struct *work)
     unregister_kprobe(&input_event_kp);
 }
 
-static void stop_init_rc_hook()
-{
-    ksu_syscall_table_unhook(__NR_read);
-    ksu_syscall_table_unhook(__NR_fstat);
-    pr_info("unregister init_rc syscall hook\n");
-}
-
 void ksu_stop_input_hook_runtime(void)
 {
     static bool input_hook_stopped = false;
@@ -675,13 +749,40 @@ void ksu_stop_input_hook_runtime(void)
     schedule_work(&stop_input_hook_work);
 }
 
+void ksu_reset_ksud_status_atomic(void)
+{
+    WRITE_ONCE(first_zygote, true);
+    WRITE_ONCE(init_rc_hooked, false);
+    WRITE_ONCE(init_second_stage_executed, false);
+    WRITE_ONCE(module_rc_loaded, false);
+    WRITE_ONCE(ksu_post_fs_data_done, false);
+    WRITE_ONCE(ksu_module_mounted, false);
+    WRITE_ONCE(ksu_boot_completed, false);
+    WRITE_ONCE(ksu_rc_pos, 0);
+    WRITE_ONCE(module_rc_pos, 0);
+#ifdef CONFIG_KSU_NON_ANDROID
+    start_init_rc_hook();
+#endif
+}
+
+void ksu_reset_ksud_status(void)
+{
+    ksu_reset_ksud_status_atomic();
+    if (module_rc_buf)
+        free_module_rc();
+}
+
 // ksud: module support
 void __init ksu_ksud_init()
 {
     int ret;
 
+#ifdef CONFIG_KSU_NON_ANDROID
+    start_init_rc_hook();
+#else
     ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
     ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
+#endif
 
     ret = register_kprobe(&input_event_kp);
     pr_info("ksud: input_event_kp: %d\n", ret);
@@ -691,9 +792,9 @@ void __init ksu_ksud_init()
 
 void __exit ksu_ksud_exit()
 {
-    // TODO:
-    // this should be done before unregister vfs_read_kp
-    // stop_init_rc_hook();
+#ifdef CONFIG_KSU_NON_ANDROID
+    stop_init_rc_hook();
+#endif
     unregister_kprobe(&input_event_kp);
     cancel_work_sync(&stop_input_hook_work);
 

@@ -22,6 +22,7 @@
 #include "feature/sulog.h"
 #include "supercall/supercall.h"
 #include "ksu.h"
+#include "infra/android_ns.h"
 #include "infra/file_wrapper.h"
 #include "selinux/selinux.h"
 #include "hook/syscall_hook.h"
@@ -289,6 +290,7 @@ void __exit kernelsu_exit(void)
     ksu_throne_tracker_exit();
 
     ksu_allowlist_exit();
+    ksu_android_ns_exit();
 
     ksu_shell_su_adb_only_exit();
     ksu_selinux_hide_exit();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
 #include <linux/fsnotify_backend.h>
@@ -22,6 +23,7 @@ struct watch_dir {
     struct fsnotify_mark *mark;
 };
 
+static DEFINE_MUTEX(observer_mutex);
 static struct fsnotify_group *g;
 
 static void ksu_track_throne_tw_func(struct callback_head *cb)
@@ -139,9 +141,25 @@ static void unwatch_one_dir(struct watch_dir *wd)
 
 static struct watch_dir g_watch = { .path = "/data/system", .mask = MASK_SYSTEM };
 
+static void ksu_observer_teardown_locked(void)
+{
+    if (IS_ERR_OR_NULL(g)) {
+        g = NULL;
+        return;
+    }
+
+    unwatch_one_dir(&g_watch);
+    // Wait for mark callbacks before module code is freed or container stops.
+    ksu_fsnotify_destroy_group(g);
+    g = NULL;
+}
+
 int ksu_observer_init(void)
 {
     int ret = 0;
+
+    mutex_lock(&observer_mutex);
+    ksu_observer_teardown_locked();
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
     g = fsnotify_alloc_group(&ksu_ops, 0);
@@ -151,22 +169,26 @@ int ksu_observer_init(void)
     if (IS_ERR(g)) {
         ret = PTR_ERR(g);
         g = NULL;
+        mutex_unlock(&observer_mutex);
         return ret;
     }
 
     ret = watch_one_dir(&g_watch);
+    mutex_unlock(&observer_mutex);
     pr_info("observer init done\n");
     return 0;
 }
 
+void ksu_observer_reset(void)
+{
+    mutex_lock(&observer_mutex);
+    ksu_observer_teardown_locked();
+    mutex_unlock(&observer_mutex);
+    pr_info("observer reset done\n");
+}
+
 void __exit ksu_observer_exit(void)
 {
-    if (IS_ERR_OR_NULL(g))
-        return;
-
-    unwatch_one_dir(&g_watch);
-    // Wait for mark callbacks before module code is freed.
-    ksu_fsnotify_destroy_group(g);
-    g = NULL;
+    ksu_observer_reset();
     pr_info("observer exit done\n");
 }

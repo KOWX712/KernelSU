@@ -8,6 +8,7 @@
 #include <linux/namei.h>
 #include <linux/proc_ns.h>
 #include <linux/pid.h>
+#include <linux/pid_namespace.h>
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/syscalls.h>
@@ -51,8 +52,10 @@ try_setns:
 
     rcu_read_lock();
     // &init_task is not init, but swapper/idle, which forks the init process
-    // so we need find init process
-    struct pid *pid_struct = find_pid_ns(1, &init_pid_ns);
+    // so we need find init process in the caller's active PID namespace
+    // (init_pid_ns on Android, container pid_namespace on Waydroid).
+    struct pid_namespace *pid_ns = task_active_pid_ns(current);
+    struct pid *pid_struct = find_pid_ns(1, pid_ns ? pid_ns : &init_pid_ns);
     if (unlikely(!pid_struct)) {
         rcu_read_unlock();
         pr_warn("failed to find pid_struct for PID 1\n");
