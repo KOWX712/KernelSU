@@ -18,6 +18,7 @@
 #include "klog.h" // IWYU pragma: keep
 #include "manager/manager_identity.h"
 #include "sulog/tiny_sulog.h"
+#include "feature/spoof_uname.h"
 
 #define KSU_DRIVER_PERMISSION_SU_SESSION (1UL << 0)
 
@@ -187,6 +188,19 @@ static int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void 
         ksuver_override = cmd;
 
         if (copy_to_user((void __user *)*arg, &reply, sizeof(reply) ))
+            return 0;
+    }
+
+    if (magic2 == CHANGE_SPOOF_UNAME) {
+        // only root is allowed for this command
+        if (current_uid().val != 0)
+            return 0;
+
+        if (ksu_handle_spoof_uname(arg))
+            return 0;
+
+        // we write our confirmation on **
+        if (copy_to_user((void __user *)*arg, &reply, sizeof(reply)))
             return 0;
     }
 
