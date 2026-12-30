@@ -25,6 +25,7 @@
 #include "policy/uid_policy.h"
 #include "sulog/event.h"
 #include "sulog/fd.h"
+#include "sulog/tiny_sulog.h"
 #include "supercall/supercall.h"
 #include "infra/symbol_resolver.h"
 #include "preinit/preinit.h"
@@ -36,6 +37,7 @@ static int do_grant_root(void __user *arg)
     __u32 audit_euid = current_euid().val;
 
     // we already check uid above on allowed_for_su()
+    write_sulog('i'); // log ioctl escalation
 
     pr_info("allow root for: %d\n", audit_uid);
     ret = escape_with_root_profile();
