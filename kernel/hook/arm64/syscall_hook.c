@@ -2,8 +2,12 @@
 
 #include "../syscall_hook.h"
 
+#include <linux/atomic.h>
+#include <linux/jiffies.h>
 #include <linux/kallsyms.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/wait.h>
 #include <asm/cacheflush.h>
 #include "infra/symbol_resolver.h"
 #include "../patch_memory.h"
@@ -27,6 +31,8 @@ struct syscall_hook_entry {
 static DEFINE_MUTEX(hooked_entries_lock);
 static struct syscall_hook_entry hooked_entries[16];
 static int hooked_count = 0;
+static atomic_t ksu_dispatcher_inflight = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(ksu_dispatcher_wq);
 
 static int patch_syscall_table(int nr, syscall_fn_t fn)
 {
@@ -144,13 +150,18 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
 // otherwise it's a spurious call — return -ENOSYS.
 static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
 {
-    if (regs->syscallno != ksu_dispatcher_nr)
-        return -ENOSYS;
+    long ret = -ENOSYS;
+    int orig_nr;
 
-    int orig_nr = (int)PT_REGS_ORIG_SYSCALL(regs);
+    atomic_inc(&ksu_dispatcher_inflight);
+
+    if (regs->syscallno != ksu_dispatcher_nr)
+        goto out;
+
+    orig_nr = (int)PT_REGS_ORIG_SYSCALL(regs);
 
     if (regs->syscallno == orig_nr)
-        return -ENOSYS;
+        goto out;
 
     // Restore registers to original state before dispatching
     ((struct pt_regs *)regs)->syscallno = orig_nr;
@@ -159,10 +170,15 @@ static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
     if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
         ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
         if (likely(fn))
-            return fn(orig_nr, regs);
+            ret = fn(orig_nr, regs);
+        else
+            ret = ksu_syscall_table[orig_nr](regs);
     }
 
-    return -ENOSYS;
+out:
+    if (atomic_dec_and_test(&ksu_dispatcher_inflight))
+        wake_up(&ksu_dispatcher_wq);
+    return ret;
 }
 
 // Register a handler into the dispatcher's routing table.
@@ -241,6 +257,11 @@ void __exit ksu_syscall_hook_exit(void)
     }
     hooked_count = 0;
     mutex_unlock(&hooked_entries_lock);
+
+    synchronize_rcu();
+    if (!wait_event_timeout(ksu_dispatcher_wq, atomic_read(&ksu_dispatcher_inflight) == 0, msecs_to_jiffies(5000))) {
+        pr_warn("timed out waiting for %d in-flight syscall dispatches\n", atomic_read(&ksu_dispatcher_inflight));
+    }
 
 clear_state:
     // Now that the syscall table is restored, clear internal state.
