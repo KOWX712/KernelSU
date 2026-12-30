@@ -1,28 +1,183 @@
-#include "selinux.h"
-#include "linux/cred.h"
-#include "linux/sched.h"
-#include "objsec.h"
-#include "linux/version.h"
+#include <linux/cred.h>
+#include <linux/dcache.h>
+#include <linux/err.h>
+#include <linux/file.h>
+#include <linux/limits.h>
+#include <linux/mm.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/version.h>
+
+#include "selinux/selinux.h"
+#include "infra/android_ns.h"
+#include "infra/unexported.h"
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
+#include "util.h"
+
+#ifdef KSU_HAS_SELINUX
+#include "objsec.h"
+#endif
+
+#define KSU_SHELL_UID 2000
+#define KSU_WEBVIEW_ZYGOTE_UID 1053
+
+/*
+ * Lockless, atomic-safe copy of t->comm. Safe to call under tasklist_lock or
+ * rcu_read_lock() without taking task_lock().
+ */
+static void ksu_read_task_comm(struct task_struct *t, char comm[TASK_COMM_LEN])
+{
+    memcpy(comm, t->comm, TASK_COMM_LEN);
+    comm[TASK_COMM_LEN - 1] = '\0';
+}
+
+static bool ksu_comm_is_zygote(struct task_struct *t, const struct cred *cred)
+{
+    char comm[TASK_COMM_LEN];
+
+    ksu_read_task_comm(t, comm);
+    if (strncmp(comm, "zygote", 6) == 0 || strncmp(comm, "usap", 4) == 0 ||
+        strcmp(comm, "webview_zygote") == 0 || strncmp(comm, "app_process", 11) == 0)
+        return true;
+
+    /* Android ZygoteInit temporarily runs with comm "main" before specializing. */
+    if (strcmp(comm, "main") == 0 && cred && (cred->uid.val == 0 || cred->uid.val == KSU_WEBVIEW_ZYGOTE_UID))
+        return true;
+
+    return false;
+}
+
+/*
+ * Sleepable executable-path matcher for current. Must only be called from
+ * sleepable task context (e.g. syscall hooks), never under spinlocks or RCU.
+ */
+static bool ksu_current_exe_matches(const char *expected, bool prefix)
+{
+    struct mm_struct *mm = current->mm;
+    struct file *exe_file;
+    char *buf, *pathname;
+    bool match = false;
+
+    if (!mm)
+        return false;
+
+    exe_file = ksu_get_mm_exe_file(mm);
+    if (!exe_file)
+        return false;
+
+    buf = kmalloc(PATH_MAX, GFP_KERNEL);
+    if (buf) {
+        pathname = d_path(&exe_file->f_path, buf, PATH_MAX);
+        if (!IS_ERR(pathname)) {
+            if (prefix)
+                match = strncmp(pathname, expected, strlen(expected)) == 0;
+            else
+                match = strcmp(pathname, expected) == 0;
+        }
+        kfree(buf);
+    }
+
+    fput(exe_file);
+    return match;
+}
+
+static bool fallback_is_task_ksu_domain(struct task_struct *t, const struct cred *cred)
+{
+    if (!t || !cred)
+        return false;
+    if (!ksu_is_task_android_ns(t))
+        return false;
+    if (cred->uid.val != 0)
+        return false;
+    /* Zygote runs as UID 0, but must never be treated as a KSU root domain task. */
+    if (t->mm && ksu_comm_is_zygote(t, cred))
+        return false;
+    return true;
+}
+
+static bool fallback_is_task_zygote(struct task_struct *t, const struct cred *cred)
+{
+    if (!t || !t->mm || !ksu_is_task_android_ns(t))
+        return false;
+    return ksu_comm_is_zygote(t, cred);
+}
+
+static bool fallback_is_current_zygote(const struct cred *cred)
+{
+    if (!current->mm || !ksu_is_current_android_ns())
+        return false;
+    if (ksu_comm_is_zygote(current, cred))
+        return true;
+    return ksu_current_exe_matches("/system/bin/app_process", true);
+}
+
+static bool fallback_is_current_init(void)
+{
+    bool parent_is_init;
+
+    if (!ksu_is_current_android_ns())
+        return false;
+    if (ksu_is_ns_init(current))
+        return true;
+
+    rcu_read_lock();
+    parent_is_init = ksu_is_ns_init(rcu_dereference(current->real_parent));
+    rcu_read_unlock();
+
+    if (!parent_is_init)
+        return false;
+
+    return ksu_current_exe_matches("/system/bin/init", false) || ksu_current_exe_matches("/init", false);
+}
+
+static bool fallback_is_task_adbd(struct task_struct *t, const struct cred *cred)
+{
+    char comm[TASK_COMM_LEN];
+
+    if (!t || !cred || !t->mm || !ksu_is_task_android_ns(t))
+        return false;
+    if (cred->uid.val != 0 && cred->uid.val != KSU_SHELL_UID)
+        return false;
+    ksu_read_task_comm(t, comm);
+    return strcmp(comm, "adbd") == 0;
+}
+
+#ifdef KSU_HAS_SELINUX
 
 /*
  * Cached SID values for frequently checked contexts.
  * These are resolved once at init and used for fast u32 comparison
  * instead of expensive string operations on every check.
- *
- * A value of 0 means "no cached SID is available" for that context.
- * This covers both the initial "not yet cached" state and any case
- * where resolving the SID (e.g. via security_secctx_to_secid) failed.
- * In all such cases we intentionally fall back to the slower
- * string-based comparison path; this degrades performance only and
- * does not cause a functional failure.
  */
 static u32 cached_su_sid __read_mostly = 0;
 static u32 cached_zygote_sid __read_mostly = 0;
 static u32 cached_init_sid __read_mostly = 0;
 static u32 cached_adbd_sid __read_mostly = 0;
 u32 ksu_file_sid __read_mostly = 0;
+
+bool ksu_selinux_initialized(void)
+{
+    return rcu_access_pointer(selinux_state.policy) != NULL;
+}
+
+bool ksu_selinux_use_android_policy(void)
+{
+    if (!ksu_selinux_initialized())
+        return false;
+#ifdef CONFIG_KSU_NON_ANDROID
+    /*
+     * On desktop distros with SELinux enabled (e.g. Fedora targeted policy),
+     * selinux_state.policy is non-NULL but Android contexts (u:r:init:s0) do
+     * not exist. Only use SELinux SID checks if an Android policy was cached.
+     */
+    if (!cached_init_sid)
+        return false;
+#endif
+    return true;
+}
 
 static int transive_to_domain(const char *domain, struct cred *cred, bool clear_exec_sid)
 {
@@ -33,6 +188,9 @@ static int transive_to_domain(const char *domain, struct cred *cred, bool clear_
 #else
     struct cred_security_struct *tsec;
 #endif
+    if (!ksu_selinux_initialized())
+        return 0;
+
     tsec = selinux_cred(cred);
     if (!tsec) {
         pr_err("tsec == NULL!\n");
@@ -56,6 +214,9 @@ static int transive_to_domain(const char *domain, struct cred *cred, bool clear_
 
 void setup_selinux(const char *domain, struct cred *cred)
 {
+    if (!ksu_selinux_use_android_policy())
+        return;
+
     if (transive_to_domain(domain, cred, false)) {
         pr_err("transive domain failed.\n");
         return;
@@ -64,6 +225,9 @@ void setup_selinux(const char *domain, struct cred *cred)
 
 void setup_ksu_cred(void)
 {
+    if (!ksu_selinux_use_android_policy())
+        return;
+
     if (transive_to_domain(KERNEL_SU_CONTEXT, ksu_cred, false)) {
         pr_err("setup ksu cred failed.\n");
     }
@@ -71,6 +235,8 @@ void setup_ksu_cred(void)
 
 void setenforce(bool enforce)
 {
+    if (!ksu_selinux_initialized())
+        return;
 #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
     selinux_state.enforcing = enforce;
 #endif
@@ -78,6 +244,8 @@ void setenforce(bool enforce)
 
 bool getenforce(void)
 {
+    if (!ksu_selinux_initialized())
+        return false;
 #ifdef CONFIG_SECURITY_SELINUX_DISABLE
     if (selinux_state.disabled) {
         return false;
@@ -110,14 +278,12 @@ static void __security_release_secctx(struct lsm_context *cp)
 #define __security_release_secctx security_release_secctx
 #endif
 
-/*
- * Initialize cached SID values for frequently checked SELinux contexts.
- * Called once after SELinux policy is loaded (post-fs-data).
- * This eliminates expensive string comparisons in hot paths.
- */
 void cache_sid(void)
 {
     int err;
+
+    if (!ksu_selinux_initialized())
+        return;
 
     err = security_secctx_to_secid(KERNEL_SU_CONTEXT, strlen(KERNEL_SU_CONTEXT), &cached_su_sid);
     if (err) {
@@ -160,10 +326,6 @@ void cache_sid(void)
     }
 }
 
-/*
- * Fast path: compare task's SID directly against cached value.
- * Falls back to string comparison if cache is not initialized.
- */
 static bool is_sid_match(const struct cred *cred, u32 cached_sid, const char *fallback_context)
 {
     if (!cred) {
@@ -178,12 +340,10 @@ static bool is_sid_match(const struct cred *cred, u32 cached_sid, const char *fa
         return false;
     }
 
-    // Fast path: use cached SID if available
     if (likely(cached_sid != 0)) {
         return tsec->sid == cached_sid;
     }
 
-    // Slow path fallback: string comparison (only before cache is initialized)
     struct lsm_context ctx;
     bool result;
     if (__security_secid_to_secctx(tsec->sid, &ctx)) {
@@ -194,34 +354,59 @@ static bool is_sid_match(const struct cred *cred, u32 cached_sid, const char *fa
     return result;
 }
 
-bool is_task_ksu_domain(const struct cred *cred)
+bool is_task_ksu_domain(struct task_struct *t, const struct cred *cred)
 {
-    return is_sid_match(cred, cached_su_sid, KERNEL_SU_CONTEXT);
+    if (ksu_selinux_use_android_policy())
+        return is_sid_match(cred, cached_su_sid, KERNEL_SU_CONTEXT);
+    return fallback_is_task_ksu_domain(t, cred);
 }
 
 bool is_ksu_domain(void)
 {
-    return is_task_ksu_domain(current_cred());
+    return is_task_ksu_domain(current, current_cred());
+}
+
+bool is_task_zygote(struct task_struct *t, const struct cred *cred)
+{
+    if (ksu_selinux_use_android_policy())
+        return is_sid_match(cred, cached_zygote_sid, ZYGOTE_CONTEXT);
+    return fallback_is_task_zygote(t, cred);
 }
 
 bool is_zygote(const struct cred *cred)
 {
-    return is_sid_match(cred, cached_zygote_sid, ZYGOTE_CONTEXT);
+    if (ksu_selinux_use_android_policy())
+        return is_sid_match(cred, cached_zygote_sid, ZYGOTE_CONTEXT);
+    return fallback_is_current_zygote(cred);
 }
 
 bool is_init(const struct cred *cred)
 {
-    return is_sid_match(cred, cached_init_sid, INIT_CONTEXT);
+    if (ksu_selinux_use_android_policy())
+        return is_sid_match(cred, cached_init_sid, INIT_CONTEXT);
+    return fallback_is_current_init();
+}
+
+bool is_task_adbd(struct task_struct *t, const struct cred *cred)
+{
+    if (ksu_selinux_use_android_policy())
+        return is_sid_match(cred, cached_adbd_sid, ADBD_CONTEXT);
+    return fallback_is_task_adbd(t, cred);
 }
 
 bool is_adbd(const struct cred *cred)
 {
-    return is_sid_match(cred, cached_adbd_sid, ADBD_CONTEXT);
+    return is_task_adbd(current, cred);
 }
 
 void escape_to_root_for_adb_root(void)
 {
-    struct cred *cred = prepare_creds();
+    struct cred *cred;
+
+    if (!ksu_selinux_use_android_policy())
+        return;
+
+    cred = prepare_creds();
     if (!cred) {
         pr_err("Failed to prepare adbd's creds!\n");
         return;
@@ -234,3 +419,97 @@ void escape_to_root_for_adb_root(void)
     }
     commit_creds(cred);
 }
+
+int ksu_selinux_label_inode(struct inode *inode)
+{
+    struct inode_security_struct *wrapper_sec;
+
+    if (!ksu_selinux_use_android_policy() || !ksu_file_sid)
+        return 0;
+
+    wrapper_sec = ksu_selinux_inode(inode);
+    if (IS_ERR(wrapper_sec))
+        return PTR_ERR(wrapper_sec);
+    if (wrapper_sec)
+        wrapper_sec->sid = ksu_file_sid;
+    return 0;
+}
+
+bool ksu_selinux_wrapper_fd_ready(void)
+{
+    if (!ksu_selinux_use_android_policy())
+        return true;
+    return ksu_file_sid != 0;
+}
+
+bool ksu_selinux_has_load_policy_perm(void)
+{
+    if (!ksu_selinux_use_android_policy())
+        return current_uid().val == 0;
+    return ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__LOAD_POLICY,
+                                   NULL) == 0;
+}
+
+#else /* !KSU_HAS_SELINUX */
+
+bool ksu_selinux_initialized(void)
+{
+    return false;
+}
+
+bool ksu_selinux_use_android_policy(void)
+{
+    return false;
+}
+
+bool is_task_ksu_domain(struct task_struct *t, const struct cred *cred)
+{
+    return fallback_is_task_ksu_domain(t, cred);
+}
+
+bool is_ksu_domain(void)
+{
+    return fallback_is_task_ksu_domain(current, current_cred());
+}
+
+bool is_task_zygote(struct task_struct *t, const struct cred *cred)
+{
+    return fallback_is_task_zygote(t, cred);
+}
+
+bool is_zygote(const struct cred *cred)
+{
+    return fallback_is_current_zygote(cred);
+}
+
+bool is_init(const struct cred *cred)
+{
+    return fallback_is_current_init();
+}
+
+bool is_task_adbd(struct task_struct *t, const struct cred *cred)
+{
+    return fallback_is_task_adbd(t, cred);
+}
+
+bool is_adbd(const struct cred *cred)
+{
+    return fallback_is_task_adbd(current, cred);
+}
+
+int ksu_selinux_label_inode(struct inode *inode)
+{
+    return 0;
+}
+
+bool ksu_selinux_wrapper_fd_ready(void)
+{
+    return true;
+}
+
+bool ksu_selinux_has_load_policy_perm(void)
+{
+    return current_uid().val == 0;
+}
+
+#endif /* KSU_HAS_SELINUX */

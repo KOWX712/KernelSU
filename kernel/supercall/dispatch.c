@@ -477,7 +477,7 @@ static int do_set_feature(void __user *arg)
 
 static int do_get_wrapper_fd(void __user *arg)
 {
-    if (!ksu_file_sid) {
+    if (!ksu_selinux_wrapper_fd_ready()) {
         return -EINVAL;
     }
 

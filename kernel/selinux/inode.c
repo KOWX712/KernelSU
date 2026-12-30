@@ -19,6 +19,9 @@ int __init ksu_selinux_inode_init(void)
     s32 blob_offset;
     int ret;
 
+    if (!ksu_selinux_initialized())
+        return 0;
+
     ret = ksu_btf_field("lsm_blob_sizes", "lbs_inode", BTF_KIND_INT, sizeof(int), &blob_field);
     if (ret)
         goto fail;
@@ -48,6 +51,9 @@ int ksu_selinux_superblock_init(void)
     struct ksu_btf_field field;
     s32 offset;
     int ret;
+
+    if (!ksu_selinux_initialized())
+        return 0;
 
     ret = ksu_btf_field("lsm_blob_sizes", "lbs_superblock", BTF_KIND_INT, sizeof(int), &field);
     if (ret)
