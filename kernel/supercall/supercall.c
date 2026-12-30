@@ -14,6 +14,7 @@
 #include "uapi/supercall.h"
 #include "supercall/internal.h"
 #include "arch.h"
+#include "infra/android_ns.h"
 #include "infra/unexported.h"
 #include "util.h"
 #include "klog.h" // IWYU pragma: keep
@@ -116,9 +117,15 @@ static void ksu_install_fd_tw_func(struct callback_head *cb)
 
 static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
 {
-    struct pt_regs *real_regs = PT_REAL_REGS(regs);
-    int magic1 = (int)PT_REGS_SYSCALL_PARM1(real_regs);
-    int magic2 = (int)PT_REGS_PARM2(real_regs);
+    struct pt_regs *real_regs;
+    int magic1, magic2;
+
+    if (!ksu_is_current_android_ns())
+        return 0;
+
+    real_regs = PT_REAL_REGS(regs);
+    magic1 = (int)PT_REGS_SYSCALL_PARM1(real_regs);
+    magic2 = (int)PT_REGS_PARM2(real_regs);
 
     if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
         struct ksu_install_fd_tw *tw;
@@ -144,6 +151,16 @@ static struct kprobe reboot_kp = {
     .symbol_name = REBOOT_SYMBOL,
     .pre_handler = reboot_handler_pre,
 };
+
+void ksu_supercalls_reset_flags(void)
+{
+    ksu_supercall_reset_events();
+}
+
+void ksu_supercalls_reset(void)
+{
+    ksu_supercall_cleanup_state();
+}
 
 void __init ksu_supercalls_init(void)
 {

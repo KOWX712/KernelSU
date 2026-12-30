@@ -21,6 +21,7 @@ kernelsu-objs += hook/riscv64/patch_memory.o
 kernelsu-objs += hook/riscv64/syscall_hook.o
 endif
 
+kernelsu-objs += infra/android_ns.o
 kernelsu-objs += infra/file_wrapper.o
 kernelsu-objs += infra/event_queue.o
 kernelsu-objs += infra/seccomp_cache.o

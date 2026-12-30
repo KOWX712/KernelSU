@@ -16,6 +16,7 @@
 #include "hook/setuid_hook.h"
 #include "klog.h" // IWYU pragma: keep
 #include "manager/manager_identity.h"
+#include "infra/android_ns.h"
 #include "infra/seccomp_cache.h"
 #include "supercall/supercall.h"
 #include "hook/tp_marker.h"
@@ -23,6 +24,9 @@
 
 int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
 {
+    if (!ksu_is_current_android_ns())
+        return 0;
+
     // we rely on the fact that zygote always call setresuid(3) with same uids
 
     if (unlikely(is_uid_manager(new_uid))) {

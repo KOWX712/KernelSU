@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 #include "feature/shell_su_adb_only.h"
+#include "infra/android_ns.h"
 #include "policy/feature.h"
 #include "selinux/selinux.h"
 
@@ -28,8 +29,11 @@ static bool has_trusted_ancestor(void)
     bool found = false;
 
     rcu_read_lock();
-    // Stop at init: orphans reparented to it are not attached to a session any more
-    for (t = current; t->pid > 1 && depth < MAX_ANCESTOR_DEPTH; t = rcu_dereference(t->real_parent), depth++) {
+    // Stop at namespace init or namespace boundary: orphans reparented to init
+    // are not attached to a session any more, and host ancestors must never be
+    // treated as trusted Android ancestors.
+    for (t = current; ksu_is_task_android_ns(t) && !ksu_is_ns_init(t) && t->pid > 1 && depth < MAX_ANCESTOR_DEPTH;
+         t = rcu_dereference(t->real_parent), depth++) {
         const struct cred *cred = __task_cred(t);
         if (is_adbd(cred) || is_task_ksu_domain(cred)) {
             found = true;

@@ -26,6 +26,7 @@
 #include "supercall/supercall.h"
 #include "sulog/event.h"
 #include "ksu.h"
+#include "infra/android_ns.h"
 #include "infra/unexported.h"
 #include "util.h"
 
@@ -86,6 +87,10 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
     long ret;
     const struct cred *old_cred;
 
+    if (!ksu_is_current_android_ns()) {
+        goto do_orig_facessat;
+    }
+
     if (!ksu_is_allow_uid_for_current(current_uid().val)) {
         goto do_orig_facessat;
     }
@@ -120,6 +125,10 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
     const char __user **filename_user, *orig_filename;
     long ret;
     const struct cred *old_cred;
+
+    if (!ksu_is_current_android_ns()) {
+        goto do_orig_stat;
+    }
 
     if (!ksu_is_allow_uid_for_current(current_uid().val)) {
         goto do_orig_stat;
@@ -163,6 +172,9 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
     int tmp_fd;
     struct file *ksud_file;
     const struct cred *old_cred;
+
+    if (!ksu_is_current_android_ns())
+        goto do_orig_execve;
 
     if (execveat && ((int)PT_REGS_SYSCALL_PARM1(regs) != AT_FDCWD || (int)PT_REGS_PARM5(regs) != 0))
         goto do_orig_execve;
