@@ -4,6 +4,7 @@
 #include <linux/kprobes.h>
 #include <linux/tracepoint.h>
 #include <asm/syscall.h>
+#include <linux/module.h>
 #include <linux/ptrace.h>
 #include <linux/slab.h>
 #include <linux/task_work.h>
@@ -19,6 +20,7 @@
 #include <linux/compat.h>
 
 #include "arch.h"
+#include "core/unload.h"
 #include "infra/symbol_resolver.h"
 #include "klog.h" // IWYU pragma: keep
 #include "hook/syscall_hook_manager.h"
@@ -297,11 +299,12 @@ static void ksu_init_prepare_tw_func(struct callback_head *cb)
     u64 cleanup_gen = tw->cleanup_gen;
 
     kfree(tw);
-    if (current->flags & PF_EXITING)
-        return;
-    ksu_android_run_pending_cleanup(cleanup_gen);
-    if (current->seccomp.mode != 0)
-        ksu_disable_seccomp();
+    if (!ksu_is_unloading() && !(current->flags & PF_EXITING)) {
+        ksu_android_run_pending_cleanup(cleanup_gen);
+        if (current->seccomp.mode != 0)
+            ksu_disable_seccomp();
+    }
+    module_put(THIS_MODULE);
 }
 
 static void ksu_android_exit_reset_fn(struct work_struct *work)
@@ -383,15 +386,18 @@ static void ksu_process_exec_handler(void *data, struct task_struct *p, pid_t ol
     cleanup_gen = ksu_android_ns_cleanup_gen();
     need_cleanup = (reg > 0 && cleanup_gen > READ_ONCE(ksu_android_cleaned_gen));
 
-    if (p->seccomp.mode != 0 || need_cleanup) {
+    if ((p->seccomp.mode != 0 || need_cleanup) && !ksu_is_unloading() && try_module_get(THIS_MODULE)) {
         struct ksu_init_prepare_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
         if (tw) {
             tw->cb.func = ksu_init_prepare_tw_func;
             tw->cleanup_gen = need_cleanup ? cleanup_gen : 0;
             if (ksu_task_work_add(p, &tw->cb, TWA_RESUME)) {
                 kfree(tw);
+                module_put(THIS_MODULE);
                 pr_warn("hook_manager: failed to schedule init prepare task_work\n");
             }
+        } else {
+            module_put(THIS_MODULE);
         }
     }
 

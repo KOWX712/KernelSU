@@ -9,6 +9,7 @@
 #include <linux/rculist.h>
 #include <linux/task_work.h>
 #include <linux/version.h>
+#include "core/unload.h"
 #include "klog.h" // IWYU pragma: keep
 #include "infra/unexported.h"
 #include "manager/throne_tracker.h"
@@ -30,9 +31,9 @@ static void ksu_track_throne_tw_func(struct callback_head *cb)
 {
     kfree(cb);
     // Runs after exit_fs() if the task is exiting; path lookups would oops
-    if (current->flags & PF_EXITING)
-        return;
-    track_throne(false);
+    if (!ksu_is_unloading() && !(current->flags & PF_EXITING))
+        track_throne(false);
+    module_put(THIS_MODULE);
 }
 
 // Never scan from the fsnotify handler: fsnotify_mark_srcu and the rename's dir
@@ -44,7 +45,10 @@ static void ksu_defer_track_throne(void)
 {
     struct callback_head *cb;
 
-    if (!(current->flags & PF_KTHREAD)) {
+    if (ksu_is_unloading())
+        return;
+
+    if (!(current->flags & PF_KTHREAD) && try_module_get(THIS_MODULE)) {
         cb = kzalloc(sizeof(*cb), GFP_KERNEL);
         if (cb) {
             cb->func = ksu_track_throne_tw_func;
@@ -52,6 +56,7 @@ static void ksu_defer_track_throne(void)
                 return;
             kfree(cb);
         }
+        module_put(THIS_MODULE);
     }
     pr_warn("defer track_throne failed, run it inline\n");
     track_throne(false);

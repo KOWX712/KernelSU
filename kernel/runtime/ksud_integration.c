@@ -21,6 +21,7 @@
 #include <linux/stat.h>
 
 #include "arch.h"
+#include "core/unload.h"
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
 #include "infra/android_ns.h"
@@ -53,10 +54,12 @@ static const char KERNEL_SU_RC[] =
     "\n";
 // clang-format on
 
-static void stop_init_rc_hook();
-static void stop_execve_hook();
+static void stop_init_rc_hook(void);
+static void stop_execve_hook(void);
 
+#ifndef CONFIG_KSU_NON_ANDROID
 static struct work_struct stop_input_hook_work;
+#endif
 
 #define MAX_ARG_STRINGS 0x7FFFFFFF
 struct user_arg_ptr {
@@ -312,6 +315,13 @@ static ssize_t read_proxy(struct file *file, char __user *buf, size_t count, lof
 {
     ssize_t ret = 0;
     size_t append_count;
+    int srcu_idx = ksu_unload_enter();
+
+    if (unlikely(ksu_is_unloading())) {
+        ret = orig_read(file, buf, count, pos);
+        goto out;
+    }
+
     if (ksu_rc_pos && ksu_rc_pos < ksu_rc_len)
         goto append_ksu_rc;
     if (ksu_rc_pos >= ksu_rc_len && module_rc_pos < module_rc_len)
@@ -319,10 +329,10 @@ static ssize_t read_proxy(struct file *file, char __user *buf, size_t count, lof
 
     ret = orig_read(file, buf, count, pos);
     if (ret != 0) {
-        return ret;
+        goto out;
     }
     if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len) {
-        return ret;
+        goto out;
     }
     pr_info("read_proxy: orig read finished, start append rc\n");
 
@@ -334,7 +344,7 @@ append_ksu_rc:
         // copy_to_user returns the number of bytes that could not be copied
         if (copy_to_user(buf + ret, KERNEL_SU_RC + ksu_rc_pos, append_count)) {
             pr_info("read_proxy: append error, totally appended %ld\n", ksu_rc_pos);
-            return ret;
+            goto out;
         }
         pr_info("read_proxy: append static %zu\n", append_count);
         ksu_rc_pos += append_count;
@@ -350,7 +360,7 @@ append_module_rc:
             append_count = count - ret;
         if (copy_to_user(buf + ret, module_rc_buf + module_rc_pos, append_count)) {
             pr_info("read_proxy: module append error, totally appended %zd\n", module_rc_pos);
-            return ret;
+            goto out;
         }
         pr_info("read_proxy: append module %zu\n", append_count);
         module_rc_pos += append_count;
@@ -361,6 +371,8 @@ append_module_rc:
         }
     }
 
+out:
+    ksu_unload_exit_section(srcu_idx);
     return ret;
 }
 
@@ -368,6 +380,13 @@ static ssize_t read_iter_proxy(struct kiocb *iocb, struct iov_iter *to)
 {
     ssize_t ret = 0;
     size_t append_count;
+    int srcu_idx = ksu_unload_enter();
+
+    if (unlikely(ksu_is_unloading())) {
+        ret = orig_read_iter(iocb, to);
+        goto out;
+    }
+
     if (ksu_rc_pos && ksu_rc_pos < ksu_rc_len)
         goto append_ksu_rc;
     if (ksu_rc_pos >= ksu_rc_len && module_rc_pos < module_rc_len)
@@ -375,10 +394,10 @@ static ssize_t read_iter_proxy(struct kiocb *iocb, struct iov_iter *to)
 
     ret = orig_read_iter(iocb, to);
     if (ret != 0) {
-        return ret;
+        goto out;
     }
     if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len) {
-        return ret;
+        goto out;
     }
     pr_info("read_iter_proxy: orig read finished, start append rc\n");
 
@@ -388,7 +407,7 @@ append_ksu_rc:
         append_count = copy_to_iter(KERNEL_SU_RC + ksu_rc_pos, ksu_rc_len - ksu_rc_pos, to);
         if (!append_count) {
             pr_info("read_iter_proxy: append error, totally appended %ld\n", ksu_rc_pos);
-            return ret;
+            goto out;
         }
         pr_info("read_iter_proxy: append static %zu\n", append_count);
         ksu_rc_pos += append_count;
@@ -403,7 +422,7 @@ append_module_rc:
         append_count = copy_to_iter(module_rc_buf + module_rc_pos, module_rc_len - module_rc_pos, to);
         if (!append_count) {
             pr_info("read_iter_proxy: module append error, appended %zd\n", module_rc_pos);
-            return ret;
+            goto out;
         }
         pr_info("read_iter_proxy: append module %zu\n", append_count);
         module_rc_pos += append_count;
@@ -413,6 +432,9 @@ append_module_rc:
             free_module_rc();
         }
     }
+
+out:
+    ksu_unload_exit_section(srcu_idx);
     return ret;
 }
 
@@ -496,6 +518,7 @@ static void ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *
     fput(file);
 }
 
+#ifndef CONFIG_KSU_NON_ANDROID
 static unsigned int volumedown_pressed_count = 0;
 static unsigned int volumeup_pressed_count = 0;
 
@@ -535,14 +558,22 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
 
     return 0;
 }
+#endif
 
 bool ksu_is_fastbootd_requested(void)
 {
+#ifdef CONFIG_KSU_NON_ANDROID
+    return false;
+#else
     return !ksu_boot_completed && is_volumeup_enough(volumeup_pressed_count);
+#endif
 }
 
 bool ksu_is_safe_mode()
 {
+#ifdef CONFIG_KSU_NON_ANDROID
+    return false;
+#else
     static bool safe_mode = false;
     if (safe_mode) {
         // don't need to check again, userspace may call multiple times
@@ -565,6 +596,7 @@ bool ksu_is_safe_mode()
     }
 
     return false;
+#endif
 }
 
 static void ksu_execve_hook_ksud_common(const char __user *filename_user, const char __user *const __user *argv_user)
@@ -721,6 +753,7 @@ static void stop_init_rc_hook(void)
 }
 #endif
 
+#ifndef CONFIG_KSU_NON_ANDROID
 static int input_handle_event_handler_pre(struct kprobe *p, struct pt_regs *regs)
 {
     unsigned int *type = (unsigned int *)&PT_REGS_PARM2(regs);
@@ -748,6 +781,11 @@ void ksu_stop_input_hook_runtime(void)
     input_hook_stopped = true;
     schedule_work(&stop_input_hook_work);
 }
+#else
+void ksu_stop_input_hook_runtime(void)
+{
+}
+#endif
 
 void ksu_reset_ksud_status_atomic(void)
 {
@@ -775,28 +813,29 @@ void ksu_reset_ksud_status(void)
 // ksud: module support
 void __init ksu_ksud_init()
 {
-    int ret;
-
 #ifdef CONFIG_KSU_NON_ANDROID
     start_init_rc_hook();
 #else
+    int ret;
+
     ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
     ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
-#endif
 
     ret = register_kprobe(&input_event_kp);
     pr_info("ksud: input_event_kp: %d\n", ret);
 
     INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
+#endif
 }
 
 void __exit ksu_ksud_exit()
 {
 #ifdef CONFIG_KSU_NON_ANDROID
     stop_init_rc_hook();
-#endif
+#else
     unregister_kprobe(&input_event_kp);
     cancel_work_sync(&stop_input_hook_work);
+#endif
 
     if (module_rc_buf) {
         free_module_rc();

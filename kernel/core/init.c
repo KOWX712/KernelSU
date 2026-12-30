@@ -11,6 +11,7 @@
 #include "policy/allowlist.h"
 #include "policy/app_profile.h"
 #include "policy/feature.h"
+#include "core/unload.h"
 #include "klog.h" // IWYU pragma: keep
 #include "manager/manager_observer.h"
 #include "manager/throne_tracker.h"
@@ -116,7 +117,7 @@ int __init kernelsu_init(void)
     }
 #endif
 
-#ifdef MODULE
+#if defined(MODULE) && !defined(CONFIG_KSU_NON_ANDROID)
     ksu_late_loaded = (current->pid != 1);
 #else
     ksu_late_loaded = false;
@@ -141,12 +142,20 @@ int __init kernelsu_init(void)
         return -ENOSYS;
     }
 
+    ret = ksu_unload_init();
+    if (ret) {
+        put_cred(ksu_cred);
+        ksu_cred = NULL;
+        return ret;
+    }
+
     pr_info("initializing symbol resolver\n");
     ret = ksu_init_symbol_resolver();
     if (!ret)
         ret = ksu_init_unexported_symbols();
     if (ret) {
         pr_err("failed to resolve kernel symbols: %d\n", ret);
+        ksu_unload_exit();
         put_cred(ksu_cred);
         ksu_cred = NULL;
         return ret;
@@ -154,6 +163,7 @@ int __init kernelsu_init(void)
 
     ret = ksu_selinux_inode_init();
     if (ret) {
+        ksu_unload_exit();
         put_cred(ksu_cred);
         ksu_cred = NULL;
         return ret;
@@ -220,15 +230,13 @@ int __init kernelsu_init(void)
         ksu_file_wrapper_init();
     }
 
-#ifdef MODULE
-#ifndef CONFIG_KSU_DEBUG
+#if defined(MODULE) && !defined(CONFIG_KSU_DEBUG) && !defined(CONFIG_KSU_NON_ANDROID)
     kobject_del(&THIS_MODULE->mkobj.kobj);
-#endif
 #endif
     return 0;
 }
 
-#if defined(MODULE) && !defined(CONFIG_KSU_DEBUG)
+#if defined(MODULE) && !defined(CONFIG_KSU_DEBUG) && !defined(CONFIG_KSU_NON_ANDROID)
 static void ksu_restore_module_sysfs(void)
 {
     static struct attribute *empty_attrs[] = { NULL };
@@ -269,6 +277,9 @@ static void ksu_restore_module_sysfs(void)
 
 void __exit kernelsu_exit(void)
 {
+    // Phase 0: Mark unloading so new callbacks and deferred task_works bail out
+    ksu_unload_begin();
+
     // Phase 1: Stop all hooks first to prevent new callbacks
     ksu_syscall_hook_manager_exit();
 
@@ -281,8 +292,8 @@ void __exit kernelsu_exit(void)
 
     ksu_file_wrapper_exit();
 
-    // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
-    synchronize_rcu();
+    // Wait for all in-flight SRCU sections, RCU readers, and trampoline/return edges
+    ksu_unload_drain();
 
     // Phase 2: Now safe to release data structures
     ksu_observer_exit();
@@ -301,8 +312,9 @@ void __exit kernelsu_exit(void)
     ksu_module_blacklist_exit();
 
     put_cred(ksu_cred);
+    ksu_unload_exit();
 
-#if defined(MODULE) && !defined(CONFIG_KSU_DEBUG)
+#if defined(MODULE) && !defined(CONFIG_KSU_DEBUG) && !defined(CONFIG_KSU_NON_ANDROID)
     ksu_restore_module_sysfs();
 #endif
 }
