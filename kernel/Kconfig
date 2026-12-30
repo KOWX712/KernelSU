@@ -35,6 +35,16 @@ config KSU_DISABLE_POLICY
 	  Escalation will always use the default full root profile, and
 	  non-root handling will follow the global umount policy only.
 
+config KSU_NON_ANDROID
+	bool "KernelSU for non-Android Linux distributions"
+	depends on KSU && KALLSYMS
+	default n
+	help
+	  Enable running KernelSU on non-Android Linux distributions such as
+	  Waydroid hosts. Scopes hooks and supercalls to detected Android PID
+	  namespaces, disables Android-only boot assumptions, and allows safe
+	  module unloading via rmmod.
+
 config KSU_X86_PATCH_SYSCALL_DISPATCHER
 	bool "Dynamically patch x64's hardened syscall dispatcher to support syscall hooks"
 	depends on KSU && X86_64

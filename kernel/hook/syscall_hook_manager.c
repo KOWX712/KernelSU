@@ -19,6 +19,7 @@
 #include "hook/setuid_hook.h"
 #include "hook/syscall_hook.h"
 #include "hook/syscall_event_bridge.h"
+#include "infra/unexported.h"
 #if defined(__riscv)
 #include "hook/riscv64/syscall_regs.h"
 #endif
@@ -79,9 +80,14 @@ static void update_marker_mode_locked(void)
     if (!tracking || pending_changes)
         return;
 
+    if (!ksu_tp_sys_enter || !ksu_tp_sys_exit) {
+        ksu_set_only_listener_locked(false);
+        return;
+    }
+
     // Both events share one syscall flag, even when only sys_exit has another listener
     rcu_read_lock();
-    enter = rcu_dereference(__tracepoint_sys_enter.funcs);
+    enter = rcu_dereference(ksu_tp_sys_enter->funcs);
     // func_add() reserves one extra slot for a NULL function
     // https://android.googlesource.com/kernel/common/+/1db959352f7b544304ad8dd38caa13a75cde388d/kernel/tracepoint.c#204
     // Check that enter[0].func is ours, then use the same test as nr_func_state()
@@ -89,7 +95,7 @@ static void update_marker_mode_locked(void)
     // https://android.googlesource.com/kernel/common/+/1db959352f7b544304ad8dd38caa13a75cde388d/kernel/tracepoint.c#301
     ksu_only_listener = false;
     if (enter && READ_ONCE(enter[0].func) == ksu_sys_enter_handler) {
-        ksu_only_listener = !READ_ONCE(enter[1].func) && !rcu_access_pointer(__tracepoint_sys_exit.funcs);
+        ksu_only_listener = !READ_ONCE(enter[1].func) && !rcu_access_pointer(ksu_tp_sys_exit->funcs);
     }
     rcu_read_unlock();
 
@@ -101,7 +107,7 @@ static int tp_change_begin(struct kretprobe_instance *ri, struct pt_regs *regs)
     struct tracepoint *tp = (struct tracepoint *)PT_REGS_PARM1(regs);
     unsigned long flags;
 
-    if (tp != &__tracepoint_sys_enter && tp != &__tracepoint_sys_exit)
+    if (!tp || (tp != ksu_tp_sys_enter && tp != ksu_tp_sys_exit))
         return 1;
 
     // Restore all threads before the kernel publishes a new probe
@@ -151,6 +157,9 @@ static void __init init_tp_probes(void)
     const char *add_name = "tracepoint_add_func";
     unsigned int i;
     int ret;
+
+    if (!ksu_tp_sys_enter || !ksu_tp_sys_exit)
+        goto shared;
 
     // LTO can inline the public registration functions into ftrace and BPF
     // GKI 5.10.43 instead inlines tracepoint_add_func into its only caller
@@ -218,9 +227,14 @@ static void __init ksu_register_sys_enter(void)
 {
     int ret;
 
+    if (!ksu_tp_sys_enter) {
+        pr_err("hook_manager: sys_enter tracepoint unresolved\n");
+        return;
+    }
+
     init_tp_probes();
     ksu_mark_running_process();
-    ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
+    ret = tracepoint_probe_register_prio(ksu_tp_sys_enter, (void *)ksu_sys_enter_handler, NULL, INT_MIN);
     if (ret) {
         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
         remove_tp_probes();
@@ -259,7 +273,8 @@ void __exit ksu_syscall_hook_manager_exit(void)
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
     if (sys_enter_registered) {
         remove_tp_probes();
-        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
+        if (ksu_tp_sys_enter)
+            tracepoint_probe_unregister(ksu_tp_sys_enter, (void *)ksu_sys_enter_handler, NULL);
         tracepoint_synchronize_unregister();
         ksu_unmark_all_process();
         pr_info("hook_manager: sys_enter tracepoint unregistered\n");
