@@ -288,7 +288,7 @@ private fun AboutContent(
             ) {
                 Image(
                     modifier = Modifier.requiredSize(140.dp),
-                    painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                    painter = painterResource(id = state.appIconRes),
                     contentDescription = null,
                 )
             }

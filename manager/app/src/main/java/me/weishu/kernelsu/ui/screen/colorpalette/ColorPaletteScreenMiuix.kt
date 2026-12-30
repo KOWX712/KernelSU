@@ -1,5 +1,7 @@
 package me.weishu.kernelsu.ui.screen.colorpalette
 
+import android.content.ComponentName
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
@@ -25,8 +27,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -46,7 +50,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +61,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.materialkolor.dynamiccolor.ColorSpec
 import me.weishu.kernelsu.R
+import me.weishu.kernelsu.MainActivityKowsu
+import me.weishu.kernelsu.MainActivityOfficial
 import me.weishu.kernelsu.ui.component.miuix.ScaleDialog
 import me.weishu.kernelsu.ui.theme.AppSettings
 import me.weishu.kernelsu.ui.theme.ColorMode
@@ -104,6 +112,8 @@ fun ColorPaletteScreenMiuix(
     val backdrop = rememberBlurBackdrop(enableBlurState)
     val uiState = state.uiState
     val wide = shouldShowSplitPane()
+
+    val context = LocalContext.current
 
     Scaffold(
         topBar = {
@@ -232,6 +242,32 @@ fun ColorPaletteScreenMiuix(
                 }
                 item(key = "interface") {
                     ThemeSettingsGroup(R.string.settings_theme_group_interface) {
+                        SwitchPreference(
+                            title = stringResource(id = R.string.settings_official_icon),
+                            startAction = {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_launcher_monochrome),
+                                    contentDescription = stringResource(id = R.string.settings_official_icon),
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .size(24.dp)
+                                        .wrapContentSize(unbounded = true)
+                                        .requiredSize(48.dp),
+                                    tint = colorScheme.onBackground
+                                )
+                            },
+                            checked = uiState.enableOfficialLauncher,
+                            onCheckedChange = { enabled ->
+                                actions.onSetEnableOfficialLauncher(enabled)
+                                val pm = context.packageManager
+                                val kowsuComponent = ComponentName(context, MainActivityKowsu::class.java)
+                                val officialComponent = ComponentName(context, MainActivityOfficial::class.java)
+                                val (enableComp, disableComp) = if (enabled) officialComponent to kowsuComponent else kowsuComponent to officialComponent
+
+                                pm.setComponentEnabledSetting(enableComp, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
+                                pm.setComponentEnabledSetting(disableComp, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+                            }
+                        )
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             SwitchPreference(
                                 title = stringResource(id = R.string.settings_enable_blur),
