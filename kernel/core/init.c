@@ -29,6 +29,7 @@
 #include "feature/selinux_hide.h"
 #include "feature/module_blacklist.h"
 #include "feature/shell_su_adb_only.h"
+#include "feature/avc_spoof.h"
 #include "infra/symbol_resolver.h"
 #include "preinit/preinit.h"
 
@@ -181,6 +182,7 @@ int __init kernelsu_init(void)
 
         ksu_stop_ksud_execve_hook();
         ksu_syscall_hook_manager_init();
+        ksu_avc_spoof_init();
 
         ksu_throne_tracker_init();
         ksu_observer_init();
@@ -198,6 +200,7 @@ int __init kernelsu_init(void)
 
     } else {
         ksu_syscall_hook_manager_init();
+        ksu_avc_spoof_init();
 
         ksu_allowlist_init();
 
@@ -261,6 +264,7 @@ void __exit kernelsu_exit(void)
 {
     // Phase 1: Stop all hooks first to prevent new callbacks
     ksu_syscall_hook_manager_exit();
+    ksu_avc_spoof_exit();
 
     ksu_supercalls_exit();
 
