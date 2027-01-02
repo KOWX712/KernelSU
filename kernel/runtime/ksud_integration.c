@@ -694,6 +694,7 @@ void __exit ksu_ksud_exit()
     // this should be done before unregister vfs_read_kp
     // stop_init_rc_hook();
     unregister_kprobe(&input_event_kp);
+    cancel_work_sync(&stop_input_hook_work);
 
     if (module_rc_buf) {
         free_module_rc();
