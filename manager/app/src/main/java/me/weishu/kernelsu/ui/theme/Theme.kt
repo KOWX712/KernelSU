@@ -10,6 +10,8 @@ import me.weishu.kernelsu.data.repository.SettingsRepository
 import me.weishu.kernelsu.data.repository.SettingsRepositoryImpl
 import me.weishu.kernelsu.ui.LocalUiMode
 import me.weishu.kernelsu.ui.UiMode
+import me.weishu.kernelsu.ui.util.LocalScrollAnimation
+import me.weishu.kernelsu.ui.util.LocalShowSwitchIcon
 
 enum class ColorMode(val value: Int) {
     SYSTEM(0),
@@ -64,6 +66,9 @@ data class AppSettings(
     val colorSpec: ColorSpec.SpecVersion,
     val miuixPureBlack: Boolean = false,
     val enableOfficialLauncher: Boolean = false,
+    val classicUi: Boolean = false,
+    val showSwitchIcon: Boolean = false,
+    val scrollAnimation: Boolean = false,
 )
 
 val PaletteStyle.supportsSpec2025: Boolean
@@ -111,10 +116,12 @@ object ThemeController {
         } catch (_: Exception) {
             ColorSpec.SpecVersion.SPEC_2025
         }
-
         val enableOfficialLauncher = repo.enableOfficialLauncher
+        val classicUi = repo.classicUi
+        val showSwitchIcon = repo.showSwitchIcon
+        val scrollAnimation = repo.scrollAnimation
 
-        return AppSettings(colorMode, keyColor, paletteStyle, colorSpec, repo.miuixPureBlack, enableOfficialLauncher)
+        return AppSettings(colorMode, keyColor, paletteStyle, colorSpec, repo.miuixPureBlack, enableOfficialLauncher, classicUi, showSwitchIcon, scrollAnimation)
     }
 }
 
@@ -127,6 +134,9 @@ fun KernelSUTheme(
     CompositionLocalProvider(
         LocalColorMode provides appSettings.colorMode.value,
         LocalEnableOfficialLauncher provides appSettings.enableOfficialLauncher,
+        LocalClassicUi provides appSettings.classicUi,
+        LocalShowSwitchIcon provides appSettings.showSwitchIcon,
+        LocalScrollAnimation provides appSettings.scrollAnimation,
     ) {
         when (uiMode) {
             UiMode.Miuix -> MiuixKernelSUTheme(
@@ -155,6 +165,8 @@ fun isInDarkTheme(): Boolean {
 val LocalColorMode = staticCompositionLocalOf { 0 }
 
 val LocalEnableOfficialLauncher = staticCompositionLocalOf { false }
+
+val LocalClassicUi = staticCompositionLocalOf { false }
 
 val LocalEnableBlur = staticCompositionLocalOf { false }
 
